@@ -474,20 +474,34 @@ static void ensure_dir(const char *path)
 
 static void background(void)
 {
+    static SDL_Surface *layer;
     const int bands = 16;
     int height = FRAME_H / bands;
 
-    for (int i = 0; i < bands; i++) {
-        SDL_Color c;
-        double t = (double)i / (bands - 1);
+    /* The gradient is identical every frame; compositing it once turns a
+     * sixteen-band repaint of two million pixels into one blit. */
+    if (!layer) {
+        layer = ui_surface(FRAME_W, FRAME_H);
+        if (layer) {
+            for (int i = 0; i < bands; i++) {
+                SDL_Color c;
+                double t = (double)i / (bands - 1);
 
-        c.r = (Uint8)(C_BG_TOP.r + (C_BG_BOT.r - C_BG_TOP.r) * t);
-        c.g = (Uint8)(C_BG_TOP.g + (C_BG_BOT.g - C_BG_TOP.g) * t);
-        c.b = (Uint8)(C_BG_TOP.b + (C_BG_BOT.b - C_BG_TOP.b) * t);
-        c.a = 255;
+                c.r = (Uint8)(C_BG_TOP.r + (C_BG_BOT.r - C_BG_TOP.r) * t);
+                c.g = (Uint8)(C_BG_TOP.g + (C_BG_BOT.g - C_BG_TOP.g) * t);
+                c.b = (Uint8)(C_BG_TOP.b + (C_BG_BOT.b - C_BG_TOP.b) * t);
+                c.a = 255;
 
-        ui_rect(0, i * height, FRAME_W, (i == bands - 1) ? FRAME_H - i * height : height, c);
+                ui_surface_rect(layer, 0, i * height, FRAME_W,
+                                (i == bands - 1) ? FRAME_H - i * height : height, c);
+            }
+        }
     }
+
+    if (layer)
+        ui_blit(layer, 0, 0);
+    else
+        ui_rect(0, 0, FRAME_W, FRAME_H, C_BG_TOP);
 
     /* Soft blue glow behind the header. */
     ui_rect(0, 0, FRAME_W, 6, C_BLUE_HI);
@@ -1481,6 +1495,43 @@ static void cycle_option(int direction)
     }
 }
 
+/* One press of "Install Linux" resolves the obvious everything: a writable
+ * target with room, the default kernel, and the first downloadable distro.
+ * The confirm screen still names every choice before a byte is written, so the
+ * automatic path stays honest instead of silent. */
+static int auto_pick(void)
+{
+    int chosen = -1;
+
+    for (int i = 0; i < g_target_count; i++) {
+        if (!g_targets[i].writable)
+            continue;
+        if (!g_targets[i].internal) {
+            chosen = i;                       /* an external drive wins */
+            break;
+        }
+        if (chosen < 0)
+            chosen = i;
+    }
+
+    if (chosen < 0)
+        return 0;
+
+    g_target_sel = chosen;
+    g_kernel_sel = 0;
+
+    for (int i = 0; i < (int)(sizeof(DISTROS) / sizeof(DISTROS[0])); i++) {
+        if (!DISTROS[i].url)
+            continue;
+        g_distro_sel = i;
+        g_boot_mode = 0;
+        g_opts.auto_install = 1;
+        return 1;
+    }
+
+    return 0;
+}
+
 static void handle_input(UiInput in)
 {
     switch (g_screen) {
@@ -1495,7 +1546,13 @@ static void handle_input(UiInput in)
                 g_boot_mode = (g_menu_sel == 1);
                 g_target_sel = 0;
                 discover_targets(); /* drives may have been plugged in since boot */
-                g_screen = SCR_TARGET;
+
+                if (!g_boot_mode && auto_pick()) {
+                    /* Everything resolved itself; confirm names it, X writes it. */
+                    g_screen = SCR_CONFIRM;
+                } else {
+                    g_screen = SCR_TARGET;
+                }
             } else if (g_menu_sel == 2) {
                 g_option_sel = 0;
                 g_screen = SCR_OPTIONS;

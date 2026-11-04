@@ -18,6 +18,11 @@ void ui_shutdown(void);
 void ui_begin(void);
 void ui_present(void);
 
+/* Off-screen layer helpers: build a composited layer once, blit it every frame. */
+SDL_Surface *ui_surface(int w, int h);
+void ui_surface_rect(SDL_Surface *dst, int x, int y, int w, int h, SDL_Color color);
+void ui_blit(SDL_Surface *src, int x, int y);
+
 void ui_rect(int x, int y, int w, int h, SDL_Color color);
 
 /* Regular body text. */

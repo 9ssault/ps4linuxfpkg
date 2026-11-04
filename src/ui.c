@@ -144,6 +144,41 @@ void ui_present(void)
     SDL_UpdateWindowSurface(g_window);
 }
 
+/* Composed layers the caller caches (the background gradient, for one) come
+ * back through here instead of being rebuilt with thousands of fill calls. */
+SDL_Surface *ui_surface(int w, int h)
+{
+    return SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+}
+
+void ui_surface_rect(SDL_Surface *dst, int x, int y, int w, int h, SDL_Color color)
+{
+    SDL_Rect r;
+
+    if (!dst)
+        return;
+
+    r.x = x;
+    r.y = y;
+    r.w = w;
+    r.h = h;
+    SDL_FillRect(dst, &r, SDL_MapRGBA(dst->format, color.r, color.g, color.b, color.a));
+}
+
+void ui_blit(SDL_Surface *src, int x, int y)
+{
+    SDL_Rect at;
+
+    if (!g_canvas || !src)
+        return;
+
+    at.x = x;
+    at.y = y;
+    at.w = 0;
+    at.h = 0;
+    SDL_BlitSurface(src, NULL, g_canvas, &at);
+}
+
 void ui_rect(int x, int y, int w, int h, SDL_Color color)
 {
     SDL_Rect r;
@@ -167,17 +202,21 @@ static int div255(int x)
     return (t + (t >> 8)) >> 8;
 }
 
-static void blend_pixel(int x, int y, SDL_Color color, unsigned char coverage)
+static void blend_pixel(SDL_Surface *dst_surf, int x, int y, SDL_Color color, unsigned char coverage)
 {
     uint32_t *row;
     uint32_t dst;
+    SDL_PixelFormat *fmt;
     int alpha;
     unsigned char dr, dg, db;
 
-    if (x < 0 || y < 0 || x >= g_canvas->w || y >= g_canvas->h || coverage == 0)
+    if (!dst_surf || coverage == 0)
+        return;
+    if (x < 0 || y < 0 || x >= dst_surf->w || y >= dst_surf->h)
         return;
 
-    row = (uint32_t *)((uint8_t *)g_canvas->pixels + (size_t)y * g_canvas->pitch);
+    fmt = dst_surf->format;
+    row = (uint32_t *)((uint8_t *)dst_surf->pixels + (size_t)y * dst_surf->pitch);
     dst = row[x];
 
     alpha = div255(coverage * color.a);
@@ -185,17 +224,27 @@ static void blend_pixel(int x, int y, SDL_Color color, unsigned char coverage)
         return;
 
     if (alpha == 255) {
-        row[x] = SDL_MapRGBA(g_canvas->format, color.r, color.g, color.b, 255);
+        row[x] = ((uint32_t)(color.r >> fmt->Rloss) << fmt->Rshift)
+               | ((uint32_t)(color.g >> fmt->Gloss) << fmt->Gshift)
+               | ((uint32_t)(color.b >> fmt->Bloss) << fmt->Bshift)
+               | fmt->Amask;
         return;
     }
 
-    SDL_GetRGB(dst, g_canvas->format, &dr, &dg, &db);
+    /* Same arithmetic SDL_GetRGB / SDL_MapRGBA do, inlined: those are calls in
+     * the inner loop over every glyph pixel, and this CPU feels each one. */
+    dr = (unsigned char)(((dst & fmt->Rmask) >> fmt->Rshift) << fmt->Rloss);
+    dg = (unsigned char)(((dst & fmt->Gmask) >> fmt->Gshift) << fmt->Gloss);
+    db = (unsigned char)(((dst & fmt->Bmask) >> fmt->Bshift) << fmt->Bloss);
 
     dr = (unsigned char)div255(color.r * alpha + dr * (255 - alpha));
     dg = (unsigned char)div255(color.g * alpha + dg * (255 - alpha));
     db = (unsigned char)div255(color.b * alpha + db * (255 - alpha));
 
-    row[x] = SDL_MapRGBA(g_canvas->format, dr, dg, db, 255);
+    row[x] = ((uint32_t)(dr >> fmt->Rloss) << fmt->Rshift)
+           | ((uint32_t)(dg >> fmt->Gloss) << fmt->Gshift)
+           | ((uint32_t)(db >> fmt->Bloss) << fmt->Bshift)
+           | fmt->Amask;
 }
 
 static FT_Face face_for(int bold)
@@ -283,7 +332,28 @@ static int glyph_width(FT_Face face, unsigned char ch, int px)
     return g ? g->advance : px / 2;
 }
 
-static void draw_one_char(FT_Face face, int *pen_x, int baseline, int px,
+static int text_width(FT_Face face, int px, const char *text)
+{
+    int w = 0;
+    int best = 0;
+
+    if (!text)
+        return 0;
+
+    for (const char *p = text; *p; p++) {
+        if (*p == '\n') {
+            if (w > best)
+                best = w;
+            w = 0;
+            continue;
+        }
+        w += glyph_width(face, (unsigned char)*p, px);
+    }
+
+    return w > best ? w : best;
+}
+
+static void draw_one_char(SDL_Surface *dst_surf, FT_Face face, int *pen_x, int baseline, int px,
                           SDL_Color color, unsigned char ch)
 {
     Glyph *g = glyph_get(face, ch, px);
@@ -298,19 +368,20 @@ static void draw_one_char(FT_Face face, int *pen_x, int baseline, int px,
     for (unsigned int row = 0; row < g->rows; row++) {
         for (unsigned int col = 0; col < g->width; col++) {
             unsigned char cov = g->buffer[row * g->pitch + col];
-            blend_pixel(gx + (int)col, gy + (int)row, color, cov);
+            blend_pixel(dst_surf, gx + (int)col, gy + (int)row, color, cov);
         }
     }
 
     *pen_x += g->advance;
 }
 
-static void draw_text(FT_Face face, int x, int y, int px, SDL_Color color, const char *text)
+static void draw_text(SDL_Surface *dst_surf, FT_Face face, int x, int y, int px,
+                      SDL_Color color, const char *text)
 {
     int pen_x = x;
     int baseline = y + px;
 
-    if (!g_canvas || !face)
+    if (!dst_surf || !face)
         return;
 
     for (const char *p = text; *p; p++) {
@@ -319,16 +390,99 @@ static void draw_text(FT_Face face, int x, int y, int px, SDL_Color color, const
             baseline += px + (px / 3);
             continue;
         }
-        draw_one_char(face, &pen_x, baseline, px, color, (unsigned char)*p);
+        draw_one_char(dst_surf, face, &pen_x, baseline, px, color, (unsigned char)*p);
     }
+}
+
+/* A whole string is rasterised once and reused. Menus redraw the same labels
+ * on every key press; rebuilding a hundred glyph runs each time is what kept
+ * the frame budget at six per second. Surfaces are ARGB so the blit blends. */
+#define RUN_CACHE 192
+#define RUN_MAX_PIXELS (72 * 1024)
+
+typedef struct {
+    int          valid;
+    uint32_t     hash;
+    SDL_Surface *surf;
+} Run;
+
+static Run g_runs[RUN_CACHE];
+
+static uint32_t run_hash(const char *text, int px, int bold, SDL_Color c)
+{
+    uint32_t h = 2166136261u;
+
+    for (const char *p = text; *p; p++) {
+        h ^= (unsigned char)*p;
+        h *= 16777619u;
+    }
+    h ^= (uint32_t)px * 2654435761u;
+    h ^= (uint32_t)(bold ? 1 : 0) * 40503u;
+    h ^= ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.b;
+
+    return h ? h : 1u;
 }
 
 static void vtext(int bold, int x, int y, int px, SDL_Color color, const char *fmt, va_list args)
 {
     char buffer[1024];
+    FT_Face face;
+    uint32_t hash;
+    Run *slot;
+    int width, height;
+    SDL_Rect at;
 
     vsnprintf(buffer, sizeof(buffer), fmt, args);
-    draw_text(face_for(bold), x, y, px, color, buffer);
+
+    if (!g_canvas)
+        return;
+
+    face = face_for(bold);
+
+    if (!buffer[0])
+        return;
+
+    /* Multi-line and oversized runs are drawn straight to the canvas: caching
+     * them would hold megabytes for strings that change. */
+    if (strchr(buffer, '\n')) {
+        draw_text(g_canvas, face, x, y, px, color, buffer);
+        return;
+    }
+
+    hash = run_hash(buffer, px, bold, color);
+    slot = &g_runs[hash % RUN_CACHE];
+
+    if (!slot->valid || slot->hash != hash || !slot->surf) {
+        width = text_width(face, px, buffer) + 2;
+        height = px + px / 4 + 4;
+
+        if ((long long)width * height > RUN_MAX_PIXELS) {
+            draw_text(g_canvas, face, x, y, px, color, buffer);
+            return;
+        }
+
+        if (slot->surf)
+            SDL_FreeSurface(slot->surf);
+
+        slot->surf = SDL_CreateRGBSurfaceWithFormat(0, width, height, 32,
+                                                    SDL_PIXELFORMAT_ARGB8888);
+        if (!slot->surf) {
+            slot->valid = 0;
+            draw_text(g_canvas, face, x, y, px, color, buffer);
+            return;
+        }
+
+        SDL_FillRect(slot->surf, NULL, 0);          /* fully transparent */
+        draw_text(slot->surf, face, 1, 1, px, color, buffer);
+        slot->hash = hash;
+        slot->valid = 1;
+    }
+
+    at.x = x - 1;
+    at.y = y - 1;
+    at.w = 0;
+    at.h = 0;
+    SDL_BlitSurface(slot->surf, NULL, g_canvas, &at);
 }
 
 void ui_text(int x, int y, int px, SDL_Color color, const char *fmt, ...)
@@ -351,15 +505,7 @@ void ui_text_b(int x, int y, int px, SDL_Color color, const char *fmt, ...)
 
 int ui_text_width(int px, const char *text)
 {
-    int w = 0;
-
-    if (!text)
-        return 0;
-
-    for (const char *p = text; *p; p++)
-        w += glyph_width(face_for(0), (unsigned char)*p, px);
-
-    return w;
+    return text_width(face_for(0), px, text);
 }
 
 void ui_heading(int x, int y, int px, SDL_Color color, SDL_Color accent, const char *fmt, ...)
@@ -372,11 +518,9 @@ void ui_heading(int x, int y, int px, SDL_Color color, SDL_Color accent, const c
     vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
 
-    draw_text(face_for(1), x, y, px, color, buffer);
+    draw_text(g_canvas, face_for(1), x, y, px, color, buffer);
 
-    width = 0;
-    for (const char *p = buffer; *p; p++)
-        width += glyph_width(face_for(1), (unsigned char)*p, px);
+    width = text_width(face_for(1), px, buffer);
 
     if (width > 0)
         ui_rect(x, y + px + 18, width < 120 ? width : 120, 5, accent);
