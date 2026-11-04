@@ -1202,12 +1202,23 @@ static int run_install(void)
      * refreshed. Formatting the image again is the explicit "Erase existing
      * install" choice in Options, never a default after the first run. */
     fs_join(marker, sizeof(marker), bootdir, "ps4li.installed");
-    if (fs_exists(marker) && !g_opts.erase_existing) {
-        boot_only = 1;
-        if (g_opts.auto_install) {
+    {
+        /* The marker only exists once this app has completed a run. Boot files
+         * on their own are proof enough that a Linux is already here - an
+         * install from the tutorial, or from a version of this app before the
+         * marker existed - and the safe default is to keep it. */
+        char kernel_probe[512];
+        int encountered;
+
+        fs_join(kernel_probe, sizeof(kernel_probe), bootdir, "bzImage");
+        encountered = fs_exists(marker) || fs_exists(kernel_probe);
+
+        if (encountered && !g_opts.erase_existing) {
+            boot_only = 1;
             g_opts.auto_install = 0;
-            notify("Linux is already installed in %s - refreshing boot files only. "
-                   "Turn on 'Erase existing install' to wipe it.", t->label);
+            notify("Boot files are already in %s, so this stays an update: "
+                   "kernel, initramfs and boot args are refreshed and the disk is kept. "
+                   "Turn on 'Erase existing install' to format and start over.", t->label);
         }
     }
 

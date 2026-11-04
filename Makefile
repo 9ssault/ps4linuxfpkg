@@ -4,7 +4,7 @@
 # clang/ld.lld new enough for the x86_64-pc-freebsd12-elf target.
 
 TITLE       := PS4 Linux Installer
-VERSION     := 1.00
+VERSION     := 1.01
 TITLE_ID    := PLNX00001
 CONTENT_ID  := IV0000-PLNX00001_00-PS4LINUXINSTALL0
 
