@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   package:
@@ -58,3 +58,22 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      # Artifacts only exist behind the run page; the release is where people
+      # actually fetch the package from, so publish there too.
+      - name: Publish to the rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          body: |
+            Built from `${{ github.sha }}` on `${{ github.ref_name }}`.
+
+            `ps4-linux-installer.pkg` is the fake package. `initramfs.cpio.gz` is
+            the patched rescue initramfs bundled inside it, published separately
+            for anyone replacing it on a card by hand.
+          files: |
+            dist/ps4-linux-installer.pkg
+            dist/SHA256SUMS.txt
+            assets/initramfs.cpio.gz
+          make_latest: true

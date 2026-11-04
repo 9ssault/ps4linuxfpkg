@@ -1,0 +1,23 @@
+{
+  "0": "main.c",
+  "1": "storage.c",
+  "2": "ui.c",
+  "3": "run_install",
+  "4": "net.c",
+  "5": "with",
+  "6": "ftp.c",
+  "7": "initramfs_tool.py",
+  "8": "PS4 Linux Installer",
+  "9": "ps4li-rescue.sh",
+  "10": "PS4 Linux Installer v1.0.5",
+  "11": "ps4li-auto.sh",
+  "12": "make-icon.py",
+  "13": "build.sh",
+  "14": "verify-package.sh",
+  "15": "setup-toolchain.sh",
+  "16": "test_job_conf.sh",
+  "17": "hook.sh",
+  "18": "build-initramfs.sh",
+  "19": "fetch-payload.sh",
+  "20": "publish.sh"
+}
