@@ -17,7 +17,7 @@ if [ ! -f "$CACHE" ]; then
 fi
 
 python3 scripts/initramfs_tool.py patch "$CACHE" "$OUT" \
-  initramfs/ps4li-auto.sh initramfs/hook.sh
+  initramfs/ps4li-auto.sh initramfs/hook.sh initramfs/ps4li-rescue.sh
 
 # Prove the patched image still contains what we expect.
 tmp="$(mktemp -d)"
@@ -32,6 +32,11 @@ test -s "$tmp/bin/ps4li-auto.sh" || {
   echo "verification failed: auto-install script missing" >&2
   exit 1
 }
+test -s "$tmp/bin/ps4li" || {
+  echo "verification failed: rescue helper missing" >&2
+  exit 1
+}
 sh -n initramfs/ps4li-auto.sh
+sh -n initramfs/ps4li-rescue.sh
 
 echo "built $OUT ($(stat -c %s "$OUT") bytes)"

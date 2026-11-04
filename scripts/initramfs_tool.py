@@ -169,7 +169,7 @@ def cmd_extract(path, out_dir):
     print("extracted %d entries to %s" % (len(entries), out_dir))
 
 
-def cmd_patch(src, dst, auto_script, hook_script):
+def cmd_patch(src, dst, auto_script, hook_script, rescue_script=None):
     entries = read_archive(src)
 
     init = find(entries, "init")
@@ -207,11 +207,18 @@ def cmd_patch(src, dst, auto_script, hook_script):
     upsert("bin/ps4li-auto.sh", auto_data, stat.S_IFREG | 0o755)
     upsert("hooks/autoinstall/10-ps4li-auto", hook_data, stat.S_IFREG | 0o755)
 
+    if rescue_script:
+        with open(rescue_script, "rb") as fp:
+            upsert("bin/ps4li", fp.read(), stat.S_IFREG | 0o755)
+
     write_archive(entries, dst)
 
     # Re-read to prove the archive we just wrote parses and carries the files.
     check = read_archive(dst)
-    for name in ("bin/ps4li-auto.sh", "hooks/autoinstall/10-ps4li-auto"):
+    expected = ["bin/ps4li-auto.sh", "hooks/autoinstall/10-ps4li-auto"]
+    if rescue_script:
+        expected.append("bin/ps4li")
+    for name in expected:
         if find(check, name) is None:
             raise SystemExit("verification failed: %s missing after write" % name)
 
@@ -229,8 +236,8 @@ def main(argv):
         cmd_list(argv[2])
     elif command == "extract" and len(argv) == 4:
         cmd_extract(argv[2], argv[3])
-    elif command == "patch" and len(argv) == 6:
-        cmd_patch(argv[2], argv[3], argv[4], argv[5])
+    elif command == "patch" and len(argv) in (6, 7):
+        cmd_patch(*argv[2:])
     else:
         print(__doc__)
         return 2

@@ -13,3 +13,4 @@ ps4-linux-loader.bin
 
 # Built by scripts/build-initramfs.sh from the upstream image.
 assets/initramfs.cpio.gz
+assets/
