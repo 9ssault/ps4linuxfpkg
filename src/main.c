@@ -43,9 +43,9 @@ static const char *HOST_CANDIDATES[] = { "192.168.18.16", "127.0.0.1" };
 #define HOST_COUNT ((int)(sizeof(HOST_CANDIDATES) / sizeof(HOST_CANDIDATES[0])))
 
 /* Matches the loader's built-in command line; bootargs.txt replaces it. */
-#define DEFAULT_CMDLINE \
+#define DEFAULT_CMDLINE_FMT \
     "panic=0 clocksource=tsc consoleblank=0 net.ifnames=0 radeon.dpm=0 " \
-    "amdgpu.dpm=0 drm.debug=0 console=ttyS0,115200n8 console=tty0 " \
+    "amdgpu.dpm=%d drm.debug=0 console=ttyS0,115200n8 console=tty0 " \
     "video=HDMI-A-1:1920x1080@60"
 
 /* ---------------------------------------------------------------- theme --- */
@@ -80,6 +80,8 @@ typedef struct {
     int btrfs;
     int size_gb;
     int performance;
+    int gpu_dpm;          /* 0 = amdgpu.dpm=0 (stock), 1 = amdgpu.dpm=1 */
+    int erase_existing;   /* 0 = reinstall keeps the current Linux */
 } Options;
 
 typedef struct {
@@ -100,7 +102,7 @@ static int    g_target_sel;
 static int    g_kernel_sel;
 static int    g_distro_sel;
 
-static Options g_opts = { 1, 2048, 0, 0, 0 };
+static Options g_opts = { 1, 2048, 0, 0, 0, 0, 0 };
 static int g_option_sel;
 
 static int g_have_data_write;
@@ -353,6 +355,24 @@ static int sink_close(Sink *sink, int ok)
     }
 
     return ok;
+}
+
+static int read_small(const char *path, char *buf, size_t len)
+{
+    FILE *file;
+    size_t n;
+
+    if (len == 0)
+        return 0;
+    file = fopen(path, "rb");
+    if (!file)
+        return 0;
+    n = fread(buf, 1, len - 1, file);
+    fclose(file);
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
+        buf[--n] = '\0';
+    return 1;
 }
 
 static int put_text(const char *path, const char *text)
@@ -705,6 +725,16 @@ static void render_confirm(void)
             g_opts.performance ? ", performance boot args" : "");
     y += 54;
 
+    ui_text_b(120, y, 30, C_DIM, "GPU clocking");
+    ui_text(480, y, 30, g_opts.gpu_dpm ? C_GOOD : C_TEXT, "%s",
+            g_opts.gpu_dpm ? "on  (amdgpu.dpm=1 - black screen means revert)" : "off  (amdgpu.dpm=0, stock)");
+    y += 54;
+
+    ui_text_b(120, y, 30, C_DIM, "Existing install");
+    ui_text(480, y, 30, g_opts.erase_existing ? C_WARN : C_GOOD, "%s",
+            g_opts.erase_existing ? "will be erased" : "kept - boot files only");
+    y += 54;
+
     need = d->size ? d->size + (64ULL * 1024ULL * 1024ULL) : 0;
     free_bytes = target_free(t);
     free_text(free_s, sizeof(free_s), free_bytes);
@@ -736,10 +766,10 @@ static void render_confirm(void)
 
 static void render_options(void)
 {
-    char labels[6][48];
-    char values[6][48];
-    static const char *label_ptrs[6];
-    static const char *value_ptrs[6];
+    char labels[8][48];
+    char values[8][48];
+    static const char *label_ptrs[8];
+    static const char *value_ptrs[8];
     int y = 340;
     int row_h = 88;
 
@@ -762,9 +792,17 @@ static void render_options(void)
     snprintf(labels[4], sizeof(labels[4]), "Boot arguments");
     snprintf(values[4], sizeof(values[4]), "%s", g_opts.performance ? "Performance (mitigations off)" : "Default");
 
-    snprintf(labels[5], sizeof(labels[5]), "Back");
+    snprintf(labels[5], sizeof(labels[5]), "GPU clocking");
+    snprintf(values[5], sizeof(values[5]), "%s", g_opts.gpu_dpm
+             ? "On (amdgpu.dpm=1)" : "Off (amdgpu.dpm=0)");
 
-    for (int i = 0; i < 6; i++) {
+    snprintf(labels[6], sizeof(labels[6]), "Erase existing install");
+    snprintf(values[6], sizeof(values[6]), "%s", g_opts.erase_existing
+             ? "Yes - formats the image" : "No - keep what is on disk");
+
+    snprintf(labels[7], sizeof(labels[7]), "Back");
+
+    for (int i = 0; i < 8; i++) {
         label_ptrs[i] = labels[i];
         value_ptrs[i] = values[i];
     }
@@ -772,7 +810,7 @@ static void render_options(void)
     header("Options", "Left and right change a value. These are saved for this session.",
            0, 0);
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         int row = y + i * (row_h + 10);
         int selected = (i == g_option_sel);
 
@@ -782,7 +820,7 @@ static void render_options(void)
 
         ui_text_b(160, row + 30, 30, selected ? C_TEXT : C_DIM, "%s", labels[i]);
 
-        if (i < 5)
+        if (i < 7)
             ui_text(FRAME_W - 560, row + 32, 26, selected ? C_BLUE_HI : C_DIM, "%s", values[i]);
     }
 
@@ -1001,12 +1039,26 @@ static int write_vram(const char *bootdir, int mb)
 static int write_bootargs(const char *bootdir)
 {
     char path[512];
-    char text[512];
+    char extra_path[512];
+    char extra[192];
+    char text[768];
 
     fs_join(path, sizeof(path), bootdir, "bootargs.txt");
-    snprintf(text, sizeof(text), "%s%s\n",
-             DEFAULT_CMDLINE, g_opts.performance ? " mitigations=off" : "");
+    snprintf(text, sizeof(text), DEFAULT_CMDLINE_FMT, g_opts.gpu_dpm ? 1 : 0);
 
+    if (g_opts.performance)
+        strncat(text, " mitigations=off", sizeof(text) - strlen(text) - 1);
+
+    /* bootargs.extra is the operator's own tail: never rewritten by this app,
+     * so a kernel argument can be changed by dropping a file next to the boot
+     * files instead of rebuilding the package. */
+    fs_join(extra_path, sizeof(extra_path), bootdir, "bootargs.extra");
+    if (read_small(extra_path, extra, sizeof(extra)) && extra[0]) {
+        strncat(text, " ", sizeof(text) - strlen(text) - 1);
+        strncat(text, extra, sizeof(text) - strlen(text) - 1);
+    }
+
+    strncat(text, "\n", sizeof(text) - strlen(text) - 1);
     return put_text(path, text);
 }
 
@@ -1116,8 +1168,10 @@ static int run_install(void)
     const DistroEntry *d = &DISTROS[g_distro_sel];
     char bootdir[512];
     char path[512];
+    char marker[512];
     char dst[512];
     const char *mode;
+    int boot_only = 0;
     int injected;
 
     if (t->internal) {
@@ -1127,6 +1181,20 @@ static int run_install(void)
     } else {
         snprintf(bootdir, sizeof(bootdir), "%s", t->path);
         mode = "ext";
+    }
+
+    /* Reinstall safety, decided before anything is downloaded or written: a
+     * target that already carries a completed install only gets its boot files
+     * refreshed. Formatting the image again is the explicit "Erase existing
+     * install" choice in Options, never a default after the first run. */
+    fs_join(marker, sizeof(marker), bootdir, "ps4li.installed");
+    if (fs_exists(marker) && !g_opts.erase_existing) {
+        boot_only = 1;
+        if (g_opts.auto_install) {
+            g_opts.auto_install = 0;
+            notify("Linux is already installed in %s - refreshing boot files only. "
+                   "Turn on 'Erase existing install' to wipe it.", t->label);
+        }
     }
 
     notify("Installing %s to %s with the %s kernel",
@@ -1158,21 +1226,23 @@ static int run_install(void)
 
     notify("Boot files written to %s", bootdir);
 
-    if (t->internal)
-        snprintf(dst, sizeof(dst), "%s", INTERNAL_DISTRO);
-    else
-        fs_join(dst, sizeof(dst), bootdir, "distro.tar.xz");
+    if (!boot_only) {
+        if (t->internal)
+            snprintf(dst, sizeof(dst), "%s", INTERNAL_DISTRO);
+        else
+            fs_join(dst, sizeof(dst), bootdir, "distro.tar.xz");
 
-    if (d->url) {
-        /* Downloads land on a .part file and are renamed only when complete,
-         * so an existing archive is a finished one - do not pull 2 GB again. */
-        if (fs_exists(dst)) {
-            notify("Reusing the distro already in %s", dst);
-        } else if (!download_to(d->url, dst, "the distro image (this is the big one)")) {
+        if (d->url) {
+            /* Downloads land on a .part file and are renamed only when complete,
+             * so an existing archive is a finished one - do not pull 2 GB again. */
+            if (fs_exists(dst)) {
+                notify("Reusing the distro already in %s", dst);
+            } else if (!download_to(d->url, dst, "the distro image (this is the big one)")) {
+                return 0;
+            }
+        } else if (!import_manual_distro(find_source_usb(), dst)) {
             return 0;
         }
-    } else if (!import_manual_distro(find_source_usb(), dst)) {
-        return 0;
     }
 
     if (!g_opts.auto_install) {
@@ -1192,6 +1262,7 @@ static int run_install(void)
                      bootdir);
             return 0;
         }
+        put_text(marker, "installed\n");
     }
 
     install_payload_files();
@@ -1397,6 +1468,14 @@ static void cycle_option(int direction)
         g_opts.performance = !g_opts.performance;
         break;
 
+    case 5:
+        g_opts.gpu_dpm = !g_opts.gpu_dpm;
+        break;
+
+    case 6:
+        g_opts.erase_existing = !g_opts.erase_existing;
+        break;
+
     default:
         break;
     }
@@ -1429,7 +1508,7 @@ static void handle_input(UiInput in)
     case SCR_OPTIONS:
         if (in.up && g_option_sel > 0)
             g_option_sel--;
-        if (in.down && g_option_sel < 5)
+        if (in.down && g_option_sel < 7)
             g_option_sel++;
         if (in.left)
             cycle_option(-1);

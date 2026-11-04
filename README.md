@@ -43,7 +43,7 @@ manual installs.
 | --- | --- |
 | Zero-typing install | Internal HDD or external USB, fully unattended |
 | Manual mode | Optional; drops to the normal rescue shell if you prefer |
-| More options | Boot VRAM, internal filesystem, image size, boot arguments |
+| More options | Boot VRAM, filesystem, image size, boot arguments, GPU clocking, erase control |
 | PS4-blue UI | 1080p, controller and keyboard, Inter typeface |
 | Step notifications | Every download, write, payload send and error also lands in the PS4 notification panel |
 | Install log | `/data/ps4li.log` keeps the last 8 KB of steps, readable over GoldHEN's FTP after a failure |
@@ -75,6 +75,31 @@ manual installs.
 | Internal filesystem | ext4 / btrfs | Internal installs only |
 | Internal size | Auto / 16 / 32 / 64 / 128 GB | Auto = free space minus 4 GB, capped at 64 GB |
 | Boot arguments | Default / Performance | Performance adds `mitigations=off` |
+| GPU clocking | Off / On | On writes `amdgpu.dpm=1` instead of `=0`. If the console hangs at GPU init, power-cycle and set it back to Off — nothing on disk changed |
+| Erase existing install | No / Yes | **No** refreshes boot files and keeps the current Linux. **Yes** queues a job that formats the image again |
+
+### Reinstalling
+
+The first completed install leaves `ps4li.installed` next to the boot files. On
+every later run the app sees it and switches itself to **boot-files-only**: new
+kernel, new initramfs, new boot arguments, existing disk untouched. It also skips
+the 2 GB distro download, since the archive is no longer needed.
+
+Wiping is opt-in: turn **Erase existing install** to Yes and the job is queued as
+before. That is the only path that formats the image.
+
+### Changing kernel arguments without rebuilding
+
+`bootargs.txt` is regenerated on every run, so put anything extra in
+`bootargs.extra` beside it:
+
+```
+# /data/linux/boot/bootargs.extra   (or the USB root)
+amdgpu.dpm=1 amdgpu.gpu_recovery=1
+```
+
+That file is never written or deleted by the app — it is appended to the
+generated command line verbatim, which makes it the safe place to experiment.
 
 The installer always uses 1 GB of VRAM for the first boot, as the guide
 requires; the VRAM option applies to **Boot Linux** afterwards.
