@@ -1439,6 +1439,27 @@ static const char *const DELETE_FILES[] = {
     NULL
 };
 
+static int delete_one(const char *path)
+{
+    if (!fs_exists(path))
+        return 0;
+
+    if (remove(path) == 0) {
+        log_persist("delete: removed %s", path);
+        return 1;
+    }
+
+    /* The app sandbox can block the unlink just like it blocks writes; the
+     * GoldHEN FTP server runs outside the sandbox and can DELE it. */
+    if (ftp_delete(path)) {
+        log_persist("delete: removed %s via FTP", path);
+        return 1;
+    }
+
+    log_persist("delete: could not remove %s (errno %d)", path, errno);
+    return 0;
+}
+
 static int delete_boot_files(const char *bootdir)
 {
     char p[512];
@@ -1446,14 +1467,7 @@ static int delete_boot_files(const char *bootdir)
 
     for (int i = 0; DELETE_FILES[i]; i++) {
         fs_join(p, sizeof(p), bootdir, DELETE_FILES[i]);
-        if (!fs_exists(p))
-            continue;
-        if (remove(p) == 0) {
-            removed++;
-            log_persist("delete: removed %s", p);
-        } else {
-            log_persist("delete: could not remove %s (errno %d)", p, errno);
-        }
+        removed += delete_one(p);
     }
     return removed;
 }
@@ -1472,12 +1486,14 @@ static int run_delete(void)
     removed += delete_boot_files(bootdir);
 
     if (t->internal) {
-        /* The staged archive lives on /data; the image is the PS4-side view
+        /* Older installs put the boot files on /user/system/boot (read-only
+         * from the app) and the loader still checks it; clean both places.
+         * The staged archive lives on /data, the image is the PS4-side view
          * of /ps4hdd/app/linux.img. */
-        if (fs_exists(INTERNAL_DISTRO) && remove(INTERNAL_DISTRO) == 0)
-            removed++;
-        if (fs_exists(INTERNAL_IMAGE_APP) && remove(INTERNAL_IMAGE_APP) == 0)
-            image_removed = 1;
+        removed += delete_boot_files(INTERNAL_SYSDIR);
+        removed += delete_one(INTERNAL_DISTRO);
+        removed += delete_one(INTERNAL_SYSDIR "/distro.tar.xz");
+        image_removed = delete_one(INTERNAL_IMAGE_APP);
     }
 
     if (removed == 0 && !image_removed) {
@@ -1487,10 +1503,13 @@ static int run_delete(void)
     }
 
     snprintf(g_done_text, sizeof(g_done_text),
-             "%d item(s) deleted from %s.%s\n\n"
+             "%d item(s) deleted from %s.%s%s\n\n"
              "%s",
              removed + image_removed, bootdir,
              image_removed ? "\n\nThe internal Linux image (/user/app/linux.img) was removed as well." : "",
+             (t->internal && !image_removed)
+                 ? "\n\nThe internal image (/user/app/linux.img) was not found or could not be removed."
+                 : "",
              t->internal
                  ? "The space on the internal drive is free again. Reinstall from Install Linux."
                  : "The USB drive is clean again.");

@@ -207,6 +207,32 @@ int ftp_mkdir(const char *path)
     return ok;
 }
 
+int ftp_delete(const char *path)
+{
+    int fd;
+    int code = 0;
+    char cmd[640];
+    int ok;
+
+    if (!path || !*path || !ftp_probe())
+        return 0;
+
+    fd = open_socket(ftp_host, FTP_PORT);
+    if (fd < 0)
+        return 0;
+
+    if (!login(fd)) {
+        close(fd);
+        return 0;
+    }
+
+    snprintf(cmd, sizeof(cmd), "DELE %s", path);
+    ok = send_cmd(fd, cmd, &code, NULL, 0) && (code == 250 || code == 200);
+
+    quit(fd);
+    return ok;
+}
+
 static int parse_pasv(const char *line, char *host, size_t host_len, int *port)
 {
     const char *open;

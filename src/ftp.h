@@ -18,6 +18,7 @@ int ftp_probe_host(const char *host);
 int ftp_probe(void);
 
 int      ftp_mkdir(const char *path);
+int      ftp_delete(const char *path);
 
 FtpSink *ftp_begin(const char *path);
 int      ftp_write(FtpSink *sink, const void *data, size_t len);
