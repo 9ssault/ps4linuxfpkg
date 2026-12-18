@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep hot files in page cache (apu pin)
+Documentation=file:/usr/local/share/apu/README.md
+After=graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/apu pin --budget 600
+Nice=19
+IOSchedulingClass=idle

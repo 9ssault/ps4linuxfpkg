@@ -1,0 +1,7 @@
+{
+  "quickCapture": {
+    "enabled": true,
+    "skipConfirm": false,
+    "saveDirectory": "~/Pictures/Screenshots"
+  }
+}

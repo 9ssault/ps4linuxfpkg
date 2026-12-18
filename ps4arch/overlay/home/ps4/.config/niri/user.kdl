@@ -1,0 +1,107 @@
+// user.kdl — my keybinds, ported from Hyprland. Included AFTER the DMS fragments,
+// so a key defined here overrides the DMS default. Live-reloads on save.
+// Mod = Super.  Bindings match how I drive Hyprland so muscle memory carries over.
+
+binds {
+    // ---- focus (arrows) ----
+    Mod+Left  { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+Up    { focus-window-up; }
+    Mod+Down  { focus-window-down; }
+
+    // ---- move window/column (Super+Ctrl+arrow) ----
+    Mod+Ctrl+Left  { move-column-left; }
+    Mod+Ctrl+Right { move-column-right; }
+    Mod+Ctrl+Up    { move-window-up; }
+    Mod+Ctrl+Down  { move-window-down; }
+
+    // ---- resize (Super+Shift+arrow) ----
+    Mod+Shift+Left  { set-column-width "-5%"; }
+    Mod+Shift+Right { set-column-width "+5%"; }
+    Mod+Shift+Up    { set-window-height "-5%"; }
+    Mod+Shift+Down  { set-window-height "+5%"; }
+
+    // ---- close / fullscreen / float ----
+    Mod+Q          { close-window; }
+    Ctrl+backslash { close-window; }
+    Mod+Alt+F      { fullscreen-window; }
+    Mod+Shift+F    { toggle-window-floating; }   // overrides DMS fullscreen
+
+    // ---- workspaces: Super+1..0 to switch, Super+Shift+1..0 to move ----
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+3 { focus-workspace 3; }
+    Mod+4 { focus-workspace 4; }
+    Mod+5 { focus-workspace 5; }
+    Mod+6 { focus-workspace 6; }
+    Mod+7 { focus-workspace 7; }
+    Mod+8 { focus-workspace 8; }
+    Mod+9 { focus-workspace 9; }
+    Mod+0 { focus-workspace 10; }
+    Mod+Shift+1 { move-column-to-workspace 1; }
+    Mod+Shift+2 { move-column-to-workspace 2; }
+    Mod+Shift+3 { move-column-to-workspace 3; }
+    Mod+Shift+4 { move-column-to-workspace 4; }
+    Mod+Shift+5 { move-column-to-workspace 5; }
+    Mod+Shift+6 { move-column-to-workspace 6; }
+    Mod+Shift+7 { move-column-to-workspace 7; }
+    Mod+Shift+8 { move-column-to-workspace 8; }
+    Mod+Shift+9 { move-column-to-workspace 9; }
+    Mod+Shift+0 { move-column-to-workspace 10; }
+
+    // Ctrl+1..0 also switches workspace (Hyprland muscle memory)
+    Ctrl+1 { focus-workspace 1; }
+    Ctrl+2 { focus-workspace 2; }
+    Ctrl+3 { focus-workspace 3; }
+    Ctrl+4 { focus-workspace 4; }
+    Ctrl+5 { focus-workspace 5; }
+    Ctrl+6 { focus-workspace 6; }
+    Ctrl+7 { focus-workspace 7; }
+    Ctrl+8 { focus-workspace 8; }
+    Ctrl+9 { focus-workspace 9; }
+    Ctrl+0 { focus-workspace 10; }
+
+    // ---- apps ----
+    Mod+Return { spawn "wezterm"; }
+    Mod+T      { spawn "wezterm"; }
+    Mod+F      { spawn "helium-browser"; }            // overrides DMS maximize
+    Mod+E      { spawn "nautilus"; }
+    Mod+O      { spawn "wezterm" "start" "--class" "stool" "fish" "-c" "stool"; }
+    Ctrl+K     { spawn "/home/abc/.local/bin/quickopen"; }
+    Mod+Shift+D { spawn "/home/abc/.local/bin/fix-display"; }
+
+    // ---- panels via DMS IPC (his Hyprland panel keys re-mapped) ----
+    Mod+D { spawn "dms" "ipc" "call" "spotlight" "toggle"; }              // launcher
+    Mod+C { spawn "dms" "ipc" "call" "clipboard" "toggle"; }              // clipboard
+    Mod+V { spawn "dms" "ipc" "call" "control-center" "toggle"; }         // volume / quick settings
+    Mod+B { spawn "dms" "ipc" "call" "control-center" "toggle"; }
+    Mod+N { spawn "dms" "ipc" "call" "control-center" "openWith" "network"; }
+    Mod+W { spawn "dms" "ipc" "call" "dash" "toggle" "wallpaper"; }       // wallpaper picker
+    Mod+S { spawn "dms" "ipc" "call" "dash" "toggle" ""; }                // dashboard
+    Mod+H { spawn "dms" "ipc" "call" "settings" "focusOrToggle"; }        // settings
+    Mod+M { spawn "swiftify" "--immersive"; }
+
+    // ---- media keys ----
+    Mod+Space      { spawn "playerctl" "play-pause"; }   // overrides DMS launcher
+    XF86AudioPlay  { spawn "playerctl" "play-pause"; }
+    XF86AudioPause { spawn "playerctl" "play-pause"; }
+    XF86AudioPrev  { spawn "playerctl" "previous"; }
+    XF86AudioNext  { spawn "playerctl" "next"; }
+    XF86AudioMicMute { spawn "dms" "ipc" "call" "mic" "mute"; }
+
+    // ---- lock / power ----
+    Mod+L         { spawn "dms" "ipc" "call" "lock" "lock"; }
+    XF86PowerOff  { spawn "dms" "ipc" "call" "lock" "lock"; }
+
+    // ---- screenshots / recording (quickCapture plugin = the screenshot helper) ----
+    Print           { spawn "dms" "ipc" "call" "quickCapture" "screenshot"; }
+    Ctrl+Print      { spawn "dms" "screenshot" "full"; }
+    Alt+Print       { spawn "dms" "screenshot" "window"; }
+    Alt+X           { spawn "dms" "screenshot" "full"; }
+    Alt+S hotkey-overlay-title="Screenshot: Full Screen" { spawn "dms" "screenshot" "full"; }
+    Mod+Shift+S     { spawn "dms" "ipc" "call" "quickCapture" "screenshot"; }
+    Alt+Z           { spawn "dms" "ipc" "call" "quickCapture" "recordToggle"; }
+
+    // ---- reload the shell (his Super+R) ----
+    Mod+R { spawn "dms" "restart"; }
+}

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Prefer the venv that carries textual; fall back to the system interpreter,
+# where the TUI degrades to a one-frame dump.
+PY=/usr/local/lib/apu-venv/bin/python
+[ -x "$PY" ] || PY=/usr/bin/python3
+exec "$PY" -c 'import sys; sys.path[:0] = ["/usr/local/lib/apu", "/usr/local/lib/weigh"]; from apu.cli import main; raise SystemExit(main())' "$@"

@@ -6,7 +6,7 @@
 # The logic mirrors the stock install-linux-ext.sh / install-linux-int.sh
 # scripts, minus every prompt.
 
-. /functions.sh
+. /bin/functions/all.sh
 
 src=/temp
 conf=''
@@ -20,6 +20,15 @@ target=''
 say() { einfo "ps4li: $*"; }
 warn() { ewarn "ps4li: $*"; }
 fail() { eerror "ps4li: $*"; }
+
+# thebe-initramfs has no ps4_find_distro(); look for the archive names the
+# installer accepts (same order as the old helper).
+find_distro() {
+	for name in distro.tar.xz distro.tar.gz distro.tar.bz2 distro.tar psxitarch.tar.xz; do
+		[ -f "$1/${name}" ] && { echo "$1/${name}"; return 0; }
+	done
+	return 1
+}
 
 # ---------------------------------------------------------------- job lookup
 
@@ -86,7 +95,7 @@ find_job() {
 	ps4hdd_open >/dev/null 2>&1 || true
 	# The console's /data lands on the drive's data/ directory once the
 	# initramfs mounts it, so the app's /data/linux/boot shows up here.
-	for d in /ps4hdd/data/linux/boot /ps4hdd/linux/boot; do
+	for d in /ps4hdd/user/data/linux/boot /ps4hdd/data/linux/boot /ps4hdd/linux/boot /ps4hdd/system/boot /ps4hdd/user/system/boot; do
 		if [ -f "${d}/ps4li.conf" ]; then
 			conf="${d}/ps4li.conf"
 			source=internal
@@ -109,7 +118,7 @@ install_external() {
 	local distro cands internal part d name lbs total fat_first fat_last
 	local ext_first ext_last n
 
-	if ! distro="$(ps4_find_distro "${src}")"; then
+	if ! distro="$(find_distro "${src}")"; then
 		fail "no distro archive in ${src}"
 		return 1
 	fi
@@ -182,7 +191,7 @@ install_external() {
 	umount /newroot
 
 	say "formatting the Linux partition"
-	if ! mke2fs-new -q -t ext4 -F -L psxitarch -O ^has_journal "${target}2" || ! mount "${target}2" /newroot; then
+	if ! mke2fs -q -t ext4 -F -L psxitarch -O ^has_journal "${target}2" || ! mount "${target}2" /newroot; then
 		fail "could not format or mount ${target}2"
 		return 1
 	fi
@@ -218,9 +227,9 @@ install_internal() {
 	# (it is mounted read-only there), so the archive waits on the data
 	# partition next to the kernel. Prefer that, keep the old spot as fallback.
 	distro=''
-	for d in /ps4hdd/data/linux /ps4hdd/data/linux/boot /ps4hdd/linux /ps4hdd/linux/boot "${boot}"; do
+	for d in /ps4hdd/user/data/linux /ps4hdd/user/data/linux/boot /ps4hdd/data/linux /ps4hdd/data/linux/boot /ps4hdd/linux /ps4hdd/linux/boot /ps4hdd/user/system/boot /ps4hdd/system/boot /ps4hdd/system "${boot}"; do
 		[ -d "${d}" ] || continue
-		distro="$(ps4_find_distro "${d}")" || distro=''
+		distro="$(find_distro "${d}")" || distro=''
 		[ -n "${distro}" ] && break
 	done
 

@@ -33,7 +33,7 @@ installs itself and lands on the desktop.
    single prompt, then continues straight into the new system.
 
 **No rescue-shell typing.** The patched initramfs is upstream
-[initramfs-ps4](https://github.com/GayCorp/initramfs-ps4) plus one hook. Without
+[thebe-initramfs](https://gitlab.com/gaycorp/thebe-initramfs) plus one hook. Without
 a job file it behaves exactly like the stock image, so it stays useful for
 manual installs.
 
@@ -236,8 +236,8 @@ on the tutorial site. This app only moves their files around.
 
 Bundled third-party content:
 
-- [ps4-linux-loader](https://github.com/ps4-linux/ps4-linux-loader) v25.1,
+- [ArabPixel/ps4-linux-loader](https://github.com/ArabPixel/ps4-linux-loader) (payloads from ArabPixel/WebKitty),
   fetched at build time.
-- [initramfs-ps4](https://github.com/GayCorp/initramfs-ps4), patched.
+- [thebe-initramfs](https://gitlab.com/gaycorp/thebe-initramfs) (gaycorp), patched.
 - [Inter](https://rsms.me/inter/) typeface, SIL Open Font License 1.1
   (`assets/fonts/Inter-LICENSE.txt`).

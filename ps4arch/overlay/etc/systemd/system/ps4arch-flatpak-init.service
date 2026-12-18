@@ -1,0 +1,12 @@
+[Unit]
+Description=ps4arch: install the local Flatpak mesa-git extension tree (PS4)
+After=local-fs.target
+ConditionPathExists=/usr/share/ps4arch/flatpak/ps4gl
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ps4arch-flatpak-init
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=PS4 APU thermal guard
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ps4-thermal-guard.sh
+Restart=always
+RestartSec=5
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

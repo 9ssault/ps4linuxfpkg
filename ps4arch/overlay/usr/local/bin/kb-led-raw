@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Write one raw HID LED report byte to the SEMICO keyboard interface 0.
+# Usage: kb-led-raw <0-255>
+
+value="${1:?usage: kb-led-raw <0-255>}"
+case "$value" in
+    ''|*[!0-9]*) echo "kb-led-raw: value must be 0-255" >&2; exit 2 ;;
+esac
+(( value >= 0 && value <= 255 )) || { echo "kb-led-raw: value must be 0-255" >&2; exit 2; }
+
+DEV=""
+for h in /sys/class/hidraw/hidraw*; do
+    [ -e "$h/device/uevent" ] || continue
+    if grep -q 'HID_NAME=SEMICO USB Keyboard' "$h/device/uevent" 2>/dev/null \
+       && grep -q 'HID_PHYS=.*input0' "$h/device/uevent" 2>/dev/null; then
+        DEV="/dev/$(basename "$h")"
+        break
+    fi
+done
+
+[ -n "$DEV" ] || { echo "kb-led-raw: SEMICO keyboard hidraw not found" >&2; exit 1; }
+
+python3 - "$DEV" "$value" <<'PY'
+import sys
+path, value = sys.argv[1], int(sys.argv[2])
+# hidraw always expects the report ID as the first byte, even for report 0.
+with open(path, "wb", buffering=0) as f:
+    f.write(bytes([0x00, value]))
+PY

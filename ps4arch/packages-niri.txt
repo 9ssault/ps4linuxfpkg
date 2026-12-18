@@ -1,0 +1,49 @@
+# ps4arch — Niri + DMS profile (explicit seeds; resolved closure = 518 pkgs, ~3.2 GiB installed)
+# base
+base
+sudo
+fish
+git
+openssh
+curl
+wget
+# GPU: mesa-ps4 stack from the ps4-video repo (provides mesa/libdrm)
+mesa-ps4
+libdrm-ps4
+lib32-mesa-ps4
+lib32-libdrm-ps4
+xf86-video-amdgpu-ps4
+# desktop
+sddm
+niri
+xwayland-satellite
+dux-shell
+quickshell
+foot
+fuzzel
+xdg-desktop-portal-gtk
+polkit
+udisks2
+upower
+gvfs
+plymouth
+breeze-plymouth
+# audio
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+alsa-utils
+sof-firmware
+# network
+networkmanager
+bluez
+bluez-utils
+# ps4 platform
+zram-generator
+earlyoom
+# flatpak mesa-git extension host
+flatpak
+ostree
+# firmware: amdgpu only (Wi-Fi blobs are built into the Strawberry kernel)
+linux-firmware-amdgpu

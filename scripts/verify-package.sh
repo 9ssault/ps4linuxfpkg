@@ -38,6 +38,7 @@ FILES="eboot.bin ps4-linux-loader.elf ps4-linux-loader.bin
        assets/fonts/Inter-Regular.ttf assets/fonts/Inter-SemiBold.ttf
        assets/initramfs.cpio.gz sce_sys/about/right.sprx
        sce_module/libc.prx sce_module/libSceFios2.prx"
+[ -f assets/distro.tar.xz ] && FILES="$FILES assets/distro.tar.xz"
 
 for f in $FILES; do
   if cmp -s "$f" "$TMP/extract/uroot/$f"; then

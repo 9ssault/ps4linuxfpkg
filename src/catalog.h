@@ -9,13 +9,14 @@
  */
 
 #define INITRAMFS_URL \
-    "https://github.com/GayCorp/initramfs-ps4/releases/download/latest/initramfs.cpio.gz"
+    "https://gitlab.com/gaycorp/thebe-initramfs/-/releases/latest/downloads/initramfs.cpio.gz"
 
 typedef struct {
     const char *name;
     const char *detail;
-    const char *url;             /* NULL: must be imported from the USB drive */
+    const char *url;             /* NULL: imported from the USB drive or shipped in the package */
     unsigned long long size;     /* approximate download size in bytes */
+    int bundled;                 /* 1: shipped inside the package at /app0/assets/distro.tar.xz */
 } DistroEntry;
 
 typedef struct {
@@ -40,6 +41,10 @@ static const KernelEntry KERNELS[] = {
 /* CachyOS is the guide's recommendation but it only exists on Mega/Mediafire,
  * which cannot be fetched programmatically, so it is the "import" entry. */
 static const DistroEntry DISTROS[] = {
+    { "ps4arch",
+      "Niri + DMS image included in this package",
+      NULL, 0ULL, 1 },
+
     { "Arch + KDE",
       "Erkkola's Arch image, KDE desktop",
       "https://github.com/ErkkolaMaitohappo/arch-ps4-aur-smth-fork/releases/download/v1.1.1%2Bkde/psxitarch.tar.xz",

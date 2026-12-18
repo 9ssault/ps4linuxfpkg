@@ -1,0 +1,11 @@
+#!/bin/sh
+# Registers the bundled local ostree repo and pins the mesa-git GL extension.
+set -eu
+REPO=/usr/share/ps4arch/flatpak/ps4gl
+[ -d "$REPO" ] || exit 0
+flatpak remote-add --system --no-gpg-verify --no-enumerate mesa-git-origin "file://$REPO" 2>/dev/null || true
+for br in 25.08 26.08; do
+    flatpak install --system --noninteractive mesa-git-origin \
+        "org.freedesktop.Platform.GL.mesa-git//$br" 2>/dev/null || true
+    flatpak pin --system "runtime/org.freedesktop.Platform.GL.mesa-git/x86_64/$br" 2>/dev/null || true
+done

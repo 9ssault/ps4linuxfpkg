@@ -1,0 +1,1393 @@
+#!/usr/bin/env bash
+# everything-spoofer.sh - one CLI: identity, location, tor egress, dmi, revert.
+# Every mutation is backed up first; `panic` and `revert` undo the lot.
+set -uo pipefail
+
+BK_ROOT=/var/backups/everything-spoofer
+TORRC=/etc/tor/torrc
+TOR_BEGIN='# >>> everything-spoofer'
+TOR_END='# <<< everything-spoofer'
+NFT_TABLE=spoofnat
+NFT_FAMILY=inet
+
+c_r=$'\e[31m'; c_g=$'\e[32m'; c_y=$'\e[33m'; c_b=$'\e[36m'; c_0=$'\e[0m'
+[ -t 1 ] || { c_r=; c_g=; c_y=; c_b=; c_0=; }
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '%s  ok %s %s\n' "$c_g" "$c_0" "$*"; }
+warn() { printf '%s  !! %s %s\n' "$c_y" "$c_0" "$*"; }
+err()  { printf '%s  xx %s %s\n' "$c_r" "$c_0" "$*" >&2; }
+hdr()  { printf '\n%s%s%s\n' "$c_b" "$*" "$c_0"; }
+
+need_root() { [ "$(id -u)" = 0 ] || { err "run with sudo"; exit 1; }; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# nft reads need root: status runs unprivileged, so ask sudo without a prompt.
+nft_table_text() {
+  if [ "$(id -u)" = 0 ]; then nft list table "$NFT_FAMILY" "$NFT_TABLE" 2>/dev/null
+  else sudo -n nft list table "$NFT_FAMILY" "$NFT_TABLE" 2>/dev/null; fi
+}
+nft_has_table() { nft_table_text >/dev/null 2>&1; }
+nft_leak_packets() {
+  nft_table_text | grep -o 'packets [0-9]*' | tail -1 | awk '{print $2}'
+}
+
+# The inference proxy has to reach the model gateway on a direct socket: one tor
+# hop adds ~1.5 s per call and fails outright when an exit stalls. Match its
+# cgroup, not its uid - everything on this box is uid abc.
+proxy_cgroup() {
+  local pid cg
+  for pid in $(pgrep -f 'inference-proxy\.mjs' 2>/dev/null); do
+    cg=$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null)
+    cg=${cg#/}
+    [ -n "$cg" ] || continue
+    printf '%s %s' "$(awk -F/ '{print NF}' <<<"$cg")" "$cg"
+    return 0
+  done
+  # At boot the proxy has not started yet; reuse the path recorded by
+  # `spoof persist on`. A stale path matches nothing, so it cannot over-exempt.
+  [ -r /etc/spoof/proxy-cgroup ] && cat /etc/spoof/proxy-cgroup
+}
+
+# Same idea for CLI apps that must stay off the tunnel (freebuff, from
+# `spoof wrap on`): one "level path" per line, no leading slash.
+DIRECT_CONF=/etc/spoof/direct-cgroups
+direct_cgroups() {
+  local pcg
+  pcg=$(proxy_cgroup) && printf '%s\n' "$pcg"
+  [ -r "$DIRECT_CONF" ] && grep -E '^[0-9]+ [^ ]' "$DIRECT_CONF"
+  return 0
+}
+# grep -c, not grep -q: -q closes the pipe early and pipefail turns that into a
+# failure even when the rule is there.
+proxy_exempt() {
+  pgrep -f 'inference-proxy\.mjs' >/dev/null 2>&1 || return 1
+  proxy_cgroup >/dev/null || return 1
+  [ "$(nft_table_text | grep -c 'cgroupv2')" -gt 0 ]
+}
+tor_read() { cat "$TORRC" 2>/dev/null || sudo -n cat "$TORRC" 2>/dev/null; }
+tor_has_block() { tor_read | grep -qF "$TOR_BEGIN"; }
+exit_pin() { tor_read | grep -o 'ExitNodes {[A-Za-z]*}' | tail -1 | tr -d '{}' | awk '{print $2}'; }
+
+# Both `status` and `check` read the same two endpoints. One cache file, 60 s,
+# so repeated runs cost nothing instead of pulling bytes through the tunnel.
+EGRESS_CACHE=${TMPDIR:-/tmp}/spoof-egress.$UID
+egress_json() { # [--fresh] -> ifconfig.co/json body
+  local f=$EGRESS_CACHE age
+  if [ "${1:-}" != --fresh ] && [ -s "$f" ]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
+    [ "$age" -lt 60 ] && { cat "$f"; return 0; }
+  fi
+  local body; body=$(timeout 10 curl -sS https://ifconfig.co/json 2>/dev/null)
+  [ -n "$body" ] || return 1
+  printf '%s\n' "$body" | tee "$f"
+}
+tor_flag_json() { # [--fresh] -> check.torproject.org/api/ip body
+  local f=$EGRESS_CACHE.tor age
+  if [ "${1:-}" != --fresh ] && [ -s "$f" ]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
+    [ "$age" -lt 60 ] && { cat "$f"; return 0; }
+  fi
+  local body; body=$(timeout 10 curl -sS https://check.torproject.org/api/ip 2>/dev/null)
+  [ -n "$body" ] || return 1
+  printf '%s\n' "$body" | tee "$f"
+}
+
+# ---------- session / backups ----------
+SESSION=""
+session() {
+  [ -n "$SESSION" ] && return
+  SESSION="$BK_ROOT/$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$SESSION/files" || { err "cannot create $SESSION"; exit 1; }
+  chmod 700 "$BK_ROOT" "$SESSION"
+  : > "$SESSION/manifest.tsv"
+  echo misc > "$SESSION/scope"
+}
+set_scope() { session; echo "$1" > "$SESSION/scope"; }
+
+flat() { printf '%s' "$1" | sed 's#^/##; s#/#__#g'; }
+
+snap_file() { # snap_file <path>
+  local p=$1 d
+  session
+  if [ -L "$p" ]; then snap_state link "$(readlink "$p")" "$p"; return 0; fi
+  [ -e "$p" ] || return 0
+  d="$SESSION/files/$(flat "$p")"
+  cp -a "$p" "$d" 2>/dev/null || return 1
+  printf 'file\t%s\t%s\n' "$p" "$d" >> "$SESSION/manifest.tsv"
+}
+
+snap_state() { session; printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$SESSION/manifest.tsv"; }
+
+# restore everything recorded, newest session first
+restore_all() {
+  local want=${1:-all} dir m kind key val restored=0
+  for dir in $(ls -1d "$BK_ROOT"/*/ 2>/dev/null | sort -r); do
+    m="${dir}manifest.tsv"
+    [ -s "$m" ] || continue
+    [ "$want" != all ] && [ "$(cat "${dir}scope" 2>/dev/null)" != "$want" ] && continue
+    while IFS=$'\t' read -r kind key val; do
+      case "$kind" in
+        file)     [ -e "$val" ] && cp -a --remove-destination "$val" "$key" && restored=$((restored+1)) ;;
+        hostname) hostnamectl set-hostname "$key" >/dev/null 2>&1 && restored=$((restored+1)) ;;
+        mac)      ip link set dev "$key" address "$val" 2>/dev/null && restored=$((restored+1)) ;;
+        link)     ln -sfn "$key" "$val" && restored=$((restored+1)) ;;
+        text)     printf '%s\n' "$key" > "$val" && restored=$((restored+1)) ;;
+      esac
+    done < <(tac "$m")
+    mv "$m" "${m}.restored"
+  done
+  say "restored $restored item(s)"
+}
+
+# ---------- status ----------
+cmd_status() {
+  hdr "identity"
+  say "hostname    $(hostnamectl --static 2>/dev/null || hostname)"
+  say "machine-id  $(cat /etc/machine-id 2>/dev/null)"
+  say "chassis     $(cat /sys/class/dmi/id/chassis_type 2>/dev/null)  $(dmi_mounted "$(dmi_tgt chassis_type)" && echo "(spoofed)" || echo "(firmware)")"
+  say "vendor      $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+  say "product     $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+  hdr "network"
+  local i n
+  for i in /sys/class/net/*; do
+    n=${i##*/}; [ "$n" = lo ] && continue
+    printf '  %-8s %s  wireless=%s  %s\n' "$n" "$(cat "$i/address" 2>/dev/null)" \
+      "$([ -d "$i/wireless" ] && echo yes || echo no)" "$(cat "$i/operstate" 2>/dev/null)"
+  done
+  say "  route   $(ip route show default | head -1)"
+  local eg; eg=$(egress_json | grep -o '"ip":[^,]*' | head -1 | cut -d'"' -f4)
+  say "  egress  ${eg:-unreachable}"
+  hdr "location"
+  say "timezone    $(readlink -f /etc/localtime | sed 's#.*/zoneinfo/##')"
+  say "locale      $(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null)"
+  hdr "tor"
+  say "service     $(systemctl is-active tor 2>/dev/null) / $(systemctl is-enabled tor 2>/dev/null)"
+  say "transparent $(tor_has_block && echo enabled || echo off)"
+  say "nft table   $(nft_has_table && echo present || echo absent)   dropped packets $(nft_leak_packets 2>/dev/null || echo -)"
+  say "exit pin    $(exit_pin | tr '[:lower:]' '[:upper:]' | sed 's/^$/none/')"
+  proxy_exempt && say "bypass      inference proxy direct" || say "bypass      none"
+  if [ "$(systemctl is-active tor 2>/dev/null)" = active ]; then
+    local j
+    j=$(tor_flag_json)
+    [ -n "${j:-}" ] && say "circuit     $j" || warn "circuit     no answer"
+    local g iso tz
+    g=$(egress_json)
+    if [ -n "$g" ]; then
+      iso=$(printf '%s' "$g" | grep -o '"country_iso":[^,]*' | head -1 | cut -d'"' -f4)
+      tz=$(printf '%s' "$g" | grep -o '"time_zone":[^,]*' | head -1 | cut -d'"' -f4)
+      say "exit geo    ${iso:-?}  ${tz:-?}"
+    else
+      warn "exit geo    no answer"
+    fi
+  fi
+  hdr "browser"
+  local bb; bb=$(browser_base)
+  say "session     $( [ -f "$bb/.spoof-browser" ] && echo "present  $bb" || echo none )"
+  [ -f "$bb/ua" ]  && say "user-agent  $(cat "$bb/ua")"
+  [ -f "$bb/pos" ] && say "position    $(cat "$bb/pos")"
+  local wp; wp=$(wr_path)
+  say "helium      $( [ -x "$wp" ] && echo "auto: opening helium = spoofed session  ($wp)" || echo 'stock (spoof wrap on to automate)' )"
+  hdr "backups"
+  sudo -n sh -c "ls -1d $BK_ROOT/*/" 2>/dev/null | sed 's#^#  #'
+  sudo -n sh -c "ls -1d $BK_ROOT/*/" 2>/dev/null | grep -q . || say "  none"
+}
+
+# ---------- identity ----------
+persona_defaults() {
+  case "$1" in
+    oculus)   P_HOST=quest-3;      P_CHASSIS_NOTE="laptop-class, 31" ;;
+    generic)  P_HOST="$(printf 'desk-%04x' $((RANDOM % 65536)))"; P_CHASSIS_NOTE="desktop-class, 3" ;;
+    *)        P_HOST="$(printf 'host-%04x' $((RANDOM % 65536)))"; P_CHASSIS_NOTE="unchanged" ;;
+  esac
+}
+
+cmd_identity() {
+  local persona=generic host="" do_mac=0 force_wifi=0 apply=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --persona) persona=$2; shift 2 ;;
+      --hostname) host=$2; shift 2 ;;
+      --mac) do_mac=1; shift ;;
+      --force-wifi) force_wifi=1; shift ;;
+      --apply) apply=1; shift ;;
+      *) err "unknown flag $1"; exit 2 ;;
+    esac
+  done
+  persona_defaults "$persona"
+  [ -n "$host" ] || host=$P_HOST
+
+  local newid; newid=$(cat /proc/sys/kernel/random/uuid | tr -d '-')
+  hdr "identity plan"
+  say "hostname    $(hostnamectl --static) -> $host"
+  say "machine-id  $(cat /etc/machine-id) -> $newid"
+  say "mac         $( [ $do_mac = 1 ] && echo 'rotate non-wireless links' || echo 'unchanged (use --mac)' )"
+  say "chassis     $P_CHASSIS_NOTE (firmware value, see: spoof dmi)"
+  [ $apply = 1 ] || { warn "dry run - add --apply"; return 0; }
+  need_root; set_scope identity
+
+  # hostname
+  snap_state hostname "$(hostnamectl --static)" ""
+  hostnamectl set-hostname "$host" && ok "hostname $host"
+  if grep -qE '^127\.0\.1\.1' /etc/hosts 2>/dev/null; then
+    snap_file /etc/hosts
+    sed -i -E "s/^127\.0\.1\.1.*/127.0.1.1\t$host/" /etc/hosts
+  fi
+
+  # machine-id
+  snap_file /etc/machine-id
+  [ -e /var/lib/dbus/machine-id ] && snap_file /var/lib/dbus/machine-id
+  printf '%s\n' "$newid" > /etc/machine-id
+  [ -e /var/lib/dbus/machine-id ] && printf '%s\n' "$newid" > /var/lib/dbus/machine-id
+  ok "machine-id $newid"
+
+  # MAC rotation - skip wireless uplink unless forced: it drops the link
+  if [ $do_mac = 1 ]; then
+    local i n mac gw
+    gw=$(ip route show default | awk '/default/{print $3; exit}')
+    for i in /sys/class/net/*; do
+      n=${i##*/}; [ "$n" = lo ] && continue
+      [ -d "$i/wireless" ] && [ $force_wifi = 0 ] && { warn "skip $n (wireless uplink) - --force-wifi to override"; continue; }
+      case "$(cat "$i/address" 2>/dev/null)" in 00:00:00:00*) warn "skip $n (no hw address)"; continue ;; esac
+      mac=$(printf '02:%02x:%02x:%02x:%02x:%02x' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
+      snap_state mac "$n" "$(cat "$i/address")"
+      if ip link set dev "$n" address "$mac" 2>/dev/null; then
+        ok "$n mac $mac"
+        if [ -n "$gw" ] && [ "$(ip route show default | awk '{print $5; exit}')" = "$n" ]; then
+          if ! wait_online 15; then
+            warn "$n lost connectivity - reverting mac"
+            ip link set dev "$n" address "$(cat "$i/address")" 2>/dev/null
+          fi
+        fi
+      else warn "$n mac refused (driver)"; fi
+    done
+  fi
+
+  say ""
+  say "revert: sudo spoof revert identity"
+}
+
+wait_online() {
+  local t=${1:-20} i
+  for ((i=0;i<t;i++)); do
+    timeout 3 curl -sS -o /dev/null https://api.ipify.org 2>/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# ---------- location ----------
+cmd_location() {
+  local tz="" lat="" lon="" apply=0 geo=0 install_geo=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tz) tz=$2; shift 2 ;;
+      --lat) lat=$2; shift 2 ;;
+      --lon) lon=$2; shift 2 ;;
+      --geo) geo=1; shift ;;
+      --install-geoclue) install_geo=1; shift ;;
+      --apply) apply=1; shift ;;
+      *) err "unknown flag $1"; exit 2 ;;
+    esac
+  done
+  tz=${tz:-Europe/Zurich}
+  [ -f "/usr/share/zoneinfo/$tz" ] || { err "no such zone: $tz"; exit 2; }
+  lat=${lat:-47.3769}; lon=${lon:-8.5417}
+
+  hdr "location plan"
+  say "timezone    $(readlink -f /etc/localtime | sed 's#.*/zoneinfo/##') -> $tz"
+  say "locale      $(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null) -> en_US.UTF-8 (unchanged)"
+  say "position    $lat, $lon  $( [ $geo = 1 ] && echo '(geoclue static source)' || echo '(use --geo to set it)' )"
+  say "egress      $( [ "$(systemctl is-active tor)" = active ] && tor_has_block && echo 'tor circuit' || echo 'real ip - run: spoof tor on' )"
+  [ $apply = 1 ] || { warn "dry run - add --apply"; return 0; }
+  need_root; set_scope location
+
+  snap_state link "$(readlink -f /etc/localtime)" /etc/localtime
+  ln -sfn "/usr/share/zoneinfo/$tz" /etc/localtime && ok "timezone $tz"
+  [ -f /etc/timezone ] && { snap_file /etc/timezone; printf '%s\n' "$tz" > /etc/timezone; }
+
+  if [ $install_geo = 1 ]; then
+    have pacman && pacman -S --needed --noconfirm geoclue && ok "geoclue installed"
+  fi
+
+  if [ $geo = 1 ]; then
+    if ! [ -x /usr/lib/geoclue ]; then
+      warn "geoclue not installed - run with --install-geoclue"
+    else
+      snap_file /etc/geoclue/geoclue.conf
+      snap_file /etc/geolocation
+      mkdir -p /etc/geoclue
+      cat > /etc/geoclue/geoclue.conf <<CONF
+# everything-spoofer: static position only, no wifi scan, no ip lookup
+[agent]
+whitelist=geoclue-demo-agent;gnome-shell;io.elementary.desktop.agent-geoclue2;sm.puri.Phosh;lipstick
+
+[ip]
+enable=false
+
+[network-nmea]
+enable=false
+
+[3g]
+enable=false
+
+[cdma]
+enable=false
+
+[modem-gps]
+enable=false
+
+[wifi]
+enable=false
+
+[compass]
+enable=false
+
+[static-source]
+enable=true
+CONF
+      printf '%s\n%s\n%s\n%s\n' "$lat" "$lon" 100 10 > /etc/geolocation
+      chown geoclue /etc/geolocation 2>/dev/null
+      chmod 600 /etc/geolocation
+      ok "static position $lat, $lon (/etc/geolocation)"
+      systemctl restart geoclue 2>/dev/null || systemctl start geoclue 2>/dev/null
+      ok "geoclue restarted"
+    fi
+  fi
+  say ""
+  say "revert: sudo spoof revert location"
+}
+
+# ---------- tor ----------
+tor_user() { ps -o user= -C tor 2>/dev/null | head -1 | tr -d ' '; }
+
+tor_block() {
+  # No IsolateDestAddr/IsolateDestPort: one page's subrequests must leave through
+  # ONE exit ip for the circuit's lifetime. Per-destination circuits rotate the
+  # exit per host, which reads as a bot signal and rebuilds circuits constantly.
+  cat <<EOF
+$TOR_BEGIN
+TransPort 9040 IsolateClientAddr IsolateClientProtocol
+DNSPort 5353
+ClientUseIPv6 0
+ClientPreferIPv6ORPort 0
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+ConnectionPadding 0
+$( [ -n "${EXIT_CC:-}" ] && printf 'ExitNodes {%s}\nStrictNodes 1' "$EXIT_CC" )
+$TOR_END
+EOF
+}
+
+nft_rules() {
+  local tu=$1 lan lvl path
+  lan=$(ip -4 route show scope link | awk '{print $1}' | grep -vE '^(default|127\.)' | tr '\n' ' ')
+  local crule=
+  while read -r lvl path; do
+    [ -n "$lvl" ] && [ -n "$path" ] && crule+="    socket cgroupv2 level ${lvl} \"${path}\" return"$'\n'
+  done < <(direct_cgroups)
+  cat <<EOF
+table $NFT_FAMILY $NFT_TABLE {
+  chain pre {
+    type nat hook output priority -100; policy accept;
+    meta skuid "$tu" return
+$crule
+    oifname "lo" return
+    ip daddr 127.0.0.0/8 return
+$(for r in $lan; do printf '    ip daddr %s return\n' "$r"; done)
+    meta l4proto tcp redirect to :9040
+  }
+  chain dns {
+    type nat hook output priority -100; policy accept;
+    meta skuid "$tu" return
+$crule
+    oifname "lo" return
+    udp dport 53 redirect to :5353
+    tcp dport 53 redirect to :5353
+  }
+  chain leak {
+    type filter hook output priority 0; policy accept;
+    meta skuid "$tu" return
+$crule
+    oifname "lo" return
+    ip daddr 127.0.0.0/8 return
+$(for r in $lan; do printf '    ip daddr %s return\n' "$r"; done)
+    ip daddr 255.255.255.255 return
+    ip6 daddr ::1 return
+    ip6 daddr fe80::/10 return
+    udp sport 68 return
+    udp sport 546 return
+    counter drop
+  }
+}
+EOF
+}
+
+cmd_tor() {
+  local action=status
+  case "${1:-}" in
+    '')   : ;;
+    --*)  action=on ;;          # flags only -> default action is "on"
+    *)    action=$1; shift ;;
+  esac
+  local apply=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --apply) apply=1; shift ;;
+    --exit)  EXIT_CC=${2,,}; shift 2 ;;
+    *) err "unknown flag $1"; exit 2 ;;
+  esac; done
+  # No --exit given: keep the pin already on disk. Without this a bare re-apply
+  # regenerates the block without ExitNodes, forces a tor restart, and can drop
+  # the box to direct egress if the restart misses the online window.
+  if [ -z "${EXIT_CC:-}" ]; then
+    EXIT_CC=$(exit_pin)
+    [ -n "$EXIT_CC" ] || EXIT_CC=$(sed -n 's/^exit //p' "$PERSIST_CONF" 2>/dev/null)
+  fi
+  EXIT_CC=${EXIT_CC,,}
+  case "$action" in
+    status)
+      cmd_status | sed -n '/^tor$/,$p' | head -12
+      return ;;
+    off)
+      need_root
+      if grep -qF "$TOR_BEGIN" "$TORRC"; then
+        snap_file "$TORRC"
+        sed -i '/^# >>> everything-spoofer$/,/^# <<< everything-spoofer$/d' "$TORRC" && ok "torrc block removed"
+        systemctl restart tor && ok "tor restarted"
+      else warn "no torrc block"; fi
+      nft delete table $NFT_FAMILY $NFT_TABLE 2>/dev/null && ok "nft table removed" || warn "no nft table"
+      say "transparent tor off"
+      return ;;
+    on) : ;;
+    *) err "usage: spoof tor [on|off|status] [--exit CC] [--apply]"; exit 2 ;;
+  esac
+
+  local tu; tu=$(tor_user); tu=${tu:-tor}
+  hdr "tor plan"
+  say "torrc block -> $TORRC  (TransPort 9040, DNSPort 5353, IPv4 only)"
+  say "nft $NFT_FAMILY/$NFT_TABLE -> redirect outbound TCP/DNS, drop non-Tor UDP/ICMP, exempt uid $tu and local nets"
+  [ -n "${EXIT_CC:-}" ] && say "exit country  ${EXIT_CC^^}  (ExitNodes {$EXIT_CC}, StrictNodes 1)"
+  say "exempt: $(ip -4 route show scope link | awk '{print $1}' | tr '\n' ' ')"
+  [ $apply = 1 ] || { warn "dry run - add --apply  (this reroutes ALL tcp, including this session)"; return 0; }
+  need_root; set_scope tor
+
+  # Restarting tor tears down every circuit and costs ~8 s of dead network. Only
+  # pay that when the block itself changed.
+  local want cur
+  want=$(tor_block)
+  cur=$(sed -n '/^# >>> everything-spoofer$/,/^# <<< everything-spoofer$/p' "$TORRC")
+  if [ "$cur" = "$want" ] && systemctl is-active --quiet tor; then
+    ok "torrc unchanged - restart skipped"
+  else
+    snap_file "$TORRC"
+    sed -i '/^# >>> everything-spoofer$/,/^# <<< everything-spoofer$/d' "$TORRC"
+    { echo; tor_block; } >> "$TORRC"
+    if ! systemctl restart tor; then
+      err "tor failed to restart - undoing torrc only"
+      sed -i '/^# >>> everything-spoofer$/,/^# <<< everything-spoofer$/d' "$TORRC"
+      systemctl restart tor 2>/dev/null
+      exit 1
+    fi
+    sleep 3
+    ok "torrc applied"
+  fi
+
+  nft delete table $NFT_FAMILY $NFT_TABLE 2>/dev/null
+  if nft_rules "$tu" | nft -f - ; then ok "nft redirect active"; else
+    err "nft load failed - reverting torrc"
+    sed -i '/^# >>> everything-spoofer$/,/^# <<< everything-spoofer$/d' "$TORRC"; systemctl restart tor; exit 1
+  fi
+
+  if wait_online 20; then
+    local j; j=$(timeout 15 curl -sS https://check.torproject.org/api/ip 2>/dev/null)
+    if printf '%s' "$j" | grep -q '"IsTor":true'; then ok "egress verified: $j"
+    else warn "egress works but not flagged as tor: $j"; fi
+    if [ -n "${EXIT_CC:-}" ]; then
+      local c; c=$(timeout 20 curl -sS https://ifconfig.co/json 2>/dev/null)
+      local iso; iso=$(printf '%s' "$c" | sed -n 's/.*"country_iso": *"\([A-Z]*\)".*/\1/p')
+      if [ "${iso,,}" = "$EXIT_CC" ]; then ok "exit country verified: ${iso} ($(printf '%s' "$c" | sed -n 's/.*"city": *"\([^"]*\)".*/\1/p'))"
+      else warn "exit country is ${iso:-unknown}, wanted ${EXIT_CC^^} - circuit may need a retry (SIGNAL NEWNYM)"; fi
+    fi
+  else
+    err "no connectivity through tor - auto-reverting"
+    sed -i '/^# >>> everything-spoofer$/,/^# <<< everything-spoofer$/d' "$TORRC"; systemctl restart tor
+    nft delete table $NFT_FAMILY $NFT_TABLE 2>/dev/null
+    err "reverted"
+    exit 1
+  fi
+}
+
+# ---------- dmi ----------
+# The running kernel (7.1.3-Strawberry-General-FullLTO+) has no source tree and
+# no matching headers, so an LKM is not on the table. Bind-mounting a fake file
+# over each /sys/class/dmi/id entry changes what every reader sees (hostnamectl,
+# systemd, desktop tools) with no kernel code, and unmounts cleanly.
+# Not covered: dmidecode, which walks /sys/firmware/dmi/tables/DMI itself.
+DMI_DIR=/etc/spoof/dmi
+DMI_FIELDS="sys_vendor product_name product_version product_serial product_uuid board_vendor board_name board_version board_serial bios_vendor bios_version bios_date chassis_vendor chassis_version chassis_type"
+
+dmi_mounted() { awk -v p="$1" '$2==p{f=1} END{exit !f}' /proc/mounts; }
+dmi_tgt()     { printf '/sys/devices/virtual/dmi/id/%s' "$1"; }
+
+dmi_write() {
+  mkdir -p "$DMI_DIR" && chmod 700 "$DMI_DIR"
+  # serials are minted once and reused, so the identity does not churn per run
+  [ -s "$DMI_DIR/product_uuid" ]   || cat /proc/sys/kernel/random/uuid > "$DMI_DIR/product_uuid"
+  [ -s "$DMI_DIR/product_serial" ] || printf 'QX%05X1\n' $((RANDOM)) > "$DMI_DIR/product_serial"
+  printf '%s\n' "Meta Platforms Technologies" > "$DMI_DIR/sys_vendor"
+  printf '%s\n' "Quest 3"                      > "$DMI_DIR/product_name"
+  printf '%s\n' "Quest 3"                      > "$DMI_DIR/product_version"
+  printf '%s\n' "Meta Platforms Technologies" > "$DMI_DIR/board_vendor"
+  printf '%s\n' "eureka"                       > "$DMI_DIR/board_name"
+  printf '%s\n' "1.0"                          > "$DMI_DIR/board_version"
+  printf '%s\n' "Meta Platforms Technologies" > "$DMI_DIR/bios_vendor"
+  printf '%s\n' "1.0"                          > "$DMI_DIR/bios_version"
+  printf '%s\n' "06/15/2026"                   > "$DMI_DIR/bios_date"
+  printf '%s\n' "Meta Platforms Technologies" > "$DMI_DIR/chassis_vendor"
+  printf '%s\n' "Quest 3"                      > "$DMI_DIR/chassis_version"
+  printf '%s\n' "31"                           > "$DMI_DIR/chassis_type"
+  cp "$DMI_DIR/product_serial" "$DMI_DIR/board_serial"
+}
+
+dmi_mount_all() {
+  local f n=0
+  for f in $DMI_FIELDS; do
+    [ -e "/sys/class/dmi/id/$f" ] || { warn "no /sys/class/dmi/id/$f"; continue; }
+    dmi_mounted "$(dmi_tgt "$f")" && continue
+    if mount --bind "$DMI_DIR/$f" "/sys/class/dmi/id/$f" 2>/dev/null; then n=$((n+1))
+    else warn "bind failed: $f"; fi
+  done
+  say "  $n field(s) bind-mounted"
+}
+
+dmi_umount_all() {
+  local f n=0
+  for f in $DMI_FIELDS; do
+    dmi_mounted "$(dmi_tgt "$f")" || continue
+    umount "/sys/class/dmi/id/$f" 2>/dev/null && n=$((n+1)) || warn "umount failed: $f"
+  done
+  say "  $n field(s) unmounted"
+}
+
+cmd_dmi() {
+  local action=${1:-status}
+  case "$action" in
+    status)
+      hdr "dmi (firmware identity)"
+      local f
+      for f in $DMI_FIELDS; do
+        printf '  %-16s %-38s %s\n' "$f" "$(cat "/sys/class/dmi/id/$f" 2>/dev/null)" \
+          "$(dmi_mounted "$(dmi_tgt "$f")" && echo 'bind-mount' || echo firmware)"
+      done
+      say ""
+      say "apply: sudo spoof dmi apply     undo: sudo spoof dmi revert"
+      say "dmidecode reads /sys/firmware/dmi/tables/DMI directly and is not covered"
+      ;;
+    apply)
+      need_root
+      dmi_write
+      dmi_mount_all
+      ok "sys_vendor $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+      ok "product    $(cat /sys/class/dmi/id/product_name 2>/dev/null)  chassis $(cat /sys/class/dmi/id/chassis_type 2>/dev/null)"
+      say "  hostnamectl: $(hostnamectl 2>/dev/null | sed -n 's/^ *Chassis: *//p')"
+      ;;
+    revert)
+      need_root
+      dmi_umount_all
+      rm -rf "$DMI_DIR" && ok "spoof dmi values removed"
+      ;;
+    *) err "usage: spoof dmi [status|apply|revert]"; exit 2 ;;
+  esac
+}
+
+# ---------- browser (VR session) ----------
+# A disposable browser profile (Helium, the operator's daily Chromium fork) + a local MV3 extension that rewrites the
+# whole session in both directions:
+#   - request headers: User-Agent (--user-agent) + Sec-CH-UA* via DNR modifyHeaders
+#   - page JS (MAIN world): UA/platform/userAgentData incl. high-entropy,
+#     geolocation + permissions, WebGL vendor/renderer, devices, battery,
+#     connection, WebXR; workers get UA/platform/userAgentData too.
+# Nothing outside $base is touched; `revert` deletes the tree.
+BROWSER_UA_TMPL='Mozilla/5.0 (Linux; Android 12; Quest 3) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/37.0.0.0.0 SamsungBrowser/4.0 Chrome/%s VR Safari/537.36'
+BROWSER_ACC_DEFAULT=2000     # Quest 3 stand-alone WiFi fix, not 10 m
+
+browser_home() {
+  if [ "$(id -u)" = 0 ]; then getent passwd "${SUDO_USER:-root}" | cut -d: -f6
+  else printf '%s' "$HOME"; fi
+}
+browser_base() { printf '%s/.local/share/spoof-browser' "$(browser_home)"; }
+
+# Helium only - the operator runs it, not Chromium. Resolved without PATH so a
+# wrapper installed by `spoof wrap` cannot call itself.
+browser_bin() {
+  local b d
+  for b in /usr/bin/helium-browser /usr/local/lib/helium-browser/helium /opt/helium-browser-bin/helium-wrapper; do
+    [ -x "$b" ] && { printf '%s' "$b"; return; }
+  done
+  printf '%s\n' "$PATH" | tr ':' '\n' | grep -v '/\.local/bin/*$' \
+    | while IFS= read -r d; do [ -x "$d/helium-browser" ] && { printf '%s' "$d/helium-browser"; break; }; done
+}
+
+browser_ua() {
+  local bin ver; bin=$(browser_bin)
+  # "Helium 0.20.1.1 (Chromium 156.0.8078.47)" -> 156.0.8078.47
+  ver=$("$bin" --version 2>/dev/null | sed -n 's/.*(Chromium \([0-9.]*\)).*/\1/p')
+  printf "$BROWSER_UA_TMPL" "${ver:-156.0.8078.47}"
+}
+
+browser_write_ext() { # <base> <lat> <lon> <ua> <acc>
+  local base=$1 lat=$2 lon=$3 ua=$4 acc=${5:-$BROWSER_ACC_DEFAULT} ext="$1/ext" full major och
+  full=$(printf '%s' "$ua" | sed -n 's|.*Chrome/\([0-9.]*\).*|\1|p'); full=${full:-0.0.0.0}
+  major=${full%%.*}
+  och=$(printf '%s' "$ua" | sed -n 's|.*OculusBrowser/\([0-9]*\).*|\1|p'); och=${och:-37}
+  mkdir -p "$ext"
+
+  cat > "$ext/manifest.json" <<'JSON'
+{
+  "manifest_version": 3,
+  "name": "spoof-session",
+  "version": "1.0",
+  "permissions": ["declarativeNetRequest"],
+  "host_permissions": ["<all_urls>"],
+  "declarative_net_request": { "rule_resources": [ { "id": "r", "enabled": true, "path": "rules.json" } ] },
+  "content_scripts": [ { "matches": ["<all_urls>"], "js": ["spoof.js"], "run_at": "document_start", "world": "MAIN", "all_frames": true, "match_about_blank": true, "match_origin_as_fallback": true } ]
+}
+JSON
+
+  cat > "$ext/rules.json" <<'JSON'
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        { "header": "sec-ch-ua", "operation": "set", "value": "\"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"__MAJOR__\", \"OculusBrowser\";v=\"__OCH__\"" },
+        { "header": "sec-ch-ua-mobile", "operation": "set", "value": "?1" },
+        { "header": "sec-ch-ua-platform", "operation": "set", "value": "\"Android\"" },
+        { "header": "sec-ch-ua-platform-version", "operation": "set", "value": "\"12.0.0\"" },
+        { "header": "sec-ch-ua-arch", "operation": "set", "value": "\"arm\"" },
+        { "header": "sec-ch-ua-bitness", "operation": "set", "value": "\"64\"" },
+        { "header": "sec-ch-ua-wow64", "operation": "set", "value": "?0" },
+        { "header": "sec-ch-ua-model", "operation": "set", "value": "\"Quest 3\"" },
+        { "header": "sec-ch-ua-form-factors", "operation": "set", "value": "\"XR\"" },
+        { "header": "sec-ch-ua-full-version", "operation": "set", "value": "\"__FULL__\"" },
+        { "header": "sec-ch-ua-full-version-list", "operation": "set", "value": "\"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"__FULL__\", \"OculusBrowser\";v=\"__OCH__\"" }
+      ]
+    },
+    "condition": { "urlFilter": "*", "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest", "script", "image", "font", "stylesheet", "other", "websocket"] }
+  }
+]
+JSON
+
+  cat > "$ext/spoof.js" <<'JS'
+(() => {
+  const UA = "__UA__";
+  const LAT = __LAT__, LON = __LON__, ACC = __ACC__;
+  const PLATFORM = "Linux armv8l";
+  const P = Navigator.prototype;
+  const W = (typeof WorkerNavigator !== "undefined") ? WorkerNavigator.prototype : null;
+  const def = (o, k, v) => { try { Object.defineProperty(o, k, { get: () => v, configurable: true }); } catch (e) {} };
+
+  def(P, "userAgent", UA);
+  def(P, "platform", PLATFORM);
+  if (W) { def(W, "userAgent", UA); def(W, "platform", PLATFORM); }
+
+  const chm = UA.match(/Chrome\/([0-9.]+)/);
+  const CH_FULL = chm ? chm[1] : "0.0.0.0";
+  const CH_MAJOR = CH_FULL.split(".")[0];
+  const och = UA.match(/OculusBrowser\/([0-9]+)/);
+  const OCH = och ? och[1] : "37";
+  const brands = [
+    { brand: "Not.A/Brand", version: "8" },
+    { brand: "Chromium", version: CH_MAJOR },
+    { brand: "OculusBrowser", version: OCH }
+  ];
+  const fullVersionList = brands.map(b => ({ brand: b.brand, version: b.brand === "Chromium" ? CH_FULL : b.version }));
+  const uad = {
+    brands, mobile: true, platform: "Android",
+    getHighEntropyValues: () => Promise.resolve({
+      brands, mobile: true, platform: "Android", platformVersion: "12.0.0",
+      architecture: "arm", bitness: "64", model: "Quest 3", formFactors: ["XR"],
+      uaFullVersion: CH_FULL, fullVersionList, wow64: false
+    }),
+    toJSON: () => ({ brands, mobile: true, platform: "Android" })
+  };
+  def(P, "userAgentData", uad);
+  if (W) def(W, "userAgentData", uad);
+
+  def(P, "hardwareConcurrency", 8);
+  def(P, "deviceMemory", 8);
+  if (W) { def(W, "hardwareConcurrency", 8); def(W, "deviceMemory", 8); }
+
+  // Headset: no USB/HID/serial surface exposed to the page.
+  def(P, "usb", undefined);
+  def(P, "hid", undefined);
+  def(P, "serial", undefined);
+
+  // Headset viewport: the launcher opens 1920x1080, keep screen in step.
+  const SP = Screen.prototype;
+  def(SP, "width", 1920); def(SP, "height", 1080);
+  def(SP, "availWidth", 1920); def(SP, "availHeight", 1080);
+
+  def(P, "connection", {
+    type: "wifi", effectiveType: "4g", rtt: 50, downlink: 10, downlinkMax: Infinity, saveData: false,
+    addEventListener() {}, removeEventListener() {}
+  });
+
+  def(P, "getBattery", () => Promise.resolve({
+    charging: true, level: 0.87, chargingTime: 0, dischargingTime: Infinity,
+    addEventListener() {}, removeEventListener() {}
+  }));
+
+  const pos = () => ({
+    coords: { latitude: LAT, longitude: LON, accuracy: ACC, altitude: null, altitudeAccuracy: null, heading: null, speed: null },
+    timestamp: Date.now()
+  });
+  def(P, "geolocation", {
+    getCurrentPosition: (ok) => setTimeout(() => ok(pos()), 0),
+    watchPosition: (ok) => { setTimeout(() => ok(pos()), 0); return 1; },
+    clearWatch: () => {}
+  });
+
+  const granted = ["geolocation", "xr-spatial-tracking"];
+  if (typeof Permissions !== "undefined") {
+    const { query } = Permissions.prototype;
+    try {
+      Permissions.prototype.query = function (d) {
+        const name = d && d.name;
+        if (granted.includes(name)) return Promise.resolve({ state: "granted", name, onchange: null, addEventListener() {}, removeEventListener() {} });
+        try { return query.call(this, d); } catch (e) { return Promise.resolve({ state: "prompt", name, onchange: null, addEventListener() {}, removeEventListener() {} }); }
+      };
+    } catch (e) {}
+  }
+
+  if (typeof MediaDevices !== "undefined") {
+    try {
+      Object.defineProperty(MediaDevices.prototype, "enumerateDevices", {
+        value: () => Promise.resolve([]), configurable: true
+      });
+    } catch (e) {}
+  }
+
+  // Adreno 740 = Quest 3 XR2 Gen 2 GPU.
+  const patchGL = (C) => {
+    if (!C) return;
+    const gp = C.prototype.getParameter;
+    try {
+      C.prototype.getParameter = function (p) {
+        if (p === 0x9245) return "Qualcomm";
+        if (p === 0x9246) return "Adreno (TM) 740";
+        return gp.call(this, p);
+      };
+    } catch (e) {}
+  };
+  patchGL(window.WebGLRenderingContext);
+  patchGL(window.WebGL2RenderingContext);
+
+  class XRSession extends EventTarget {
+    constructor(mode) {
+      super();
+      this.mode = mode; this.visibilityState = "visible"; this.environmentBlendMode = "opaque";
+      this.inputSources = []; this.renderState = { depthNear: 0.1, depthFar: 1000, layers: [] };
+    }
+    updateRenderState(s) { if (s) this.renderState = Object.assign(this.renderState, s); }
+    requestReferenceSpace() { return Promise.resolve({ getOffsetReferenceSpace: () => ({}) }); }
+    requestAnimationFrame(cb) { return setTimeout(() => cb(Date.now(), { session: this, getViewerPose: () => null }), 16); }
+    cancelAnimationFrame(id) { clearTimeout(id); }
+    end() { return Promise.resolve(); }
+  }
+  const xr = new EventTarget();
+  xr.isSessionSupported = (m) => Promise.resolve(m === "immersive-vr" || m === "inline");
+  xr.requestSession = (m) => (m === "immersive-vr" || m === "inline")
+    ? Promise.resolve(new XRSession(m))
+    : Promise.reject(new DOMException("Unsupported session mode: " + m, "NotSupportedError"));
+  def(P, "xr", xr);
+
+  // Fingerprint scripts build workers from blobs; rewrite the blob at Worker
+  // construction so the worker realm reports the same UA/platform as the page.
+  const WPATCH = '(()=>{const P=typeof WorkerNavigator!=="undefined"?WorkerNavigator.prototype:Navigator.prototype;' +
+    'try{Object.defineProperty(P,"platform",{get:()=>"Linux armv8l",configurable:true});}catch(e){}' +
+    'try{Object.defineProperty(P,"userAgent",{get:()=>"' + UA + '",configurable:true});}catch(e){}})();\n';
+  const cob = URL.createObjectURL;
+  const wrapWorker = (Native) => new Proxy(Native, {
+    construct(t, args) {
+      try {
+        if (typeof args[0] === "string" && args[0].startsWith("blob:")) {
+          const x = new XMLHttpRequest();
+          x.open("GET", args[0], false);
+          x.send();
+          args[0] = cob.call(URL, new Blob([WPATCH, x.responseText], { type: "text/javascript" }));
+        }
+      } catch (e) {}
+      return Reflect.construct(t, args);
+    }
+  });
+  try {
+    if (window.Worker) window.Worker = wrapWorker(window.Worker);
+    if (window.SharedWorker) window.SharedWorker = wrapWorker(window.SharedWorker);
+  } catch (e) {}
+})();
+JS
+
+  sed -i "s|__UA__|$ua|; s|__LAT__|$lat|; s|__LON__|$lon|; s|__ACC__|$acc|" "$ext/spoof.js"
+  sed -i "s|__MAJOR__|$major|g; s|__FULL__|$full|g; s|__OCH__|$och|g" "$ext/rules.json"
+  printf '%s\n' "$ua" > "$base/ua"
+  printf '%s, %s\n' "$lat" "$lon" > "$base/pos"
+  printf '%s\n' "$acc" > "$base/acc"
+  : > "$base/.spoof-browser"
+}
+
+browser_probe() { # headless check of the materialized session
+  local base; base=$(browser_base)
+  [ -f "$base/ext/manifest.json" ] || { err "no session - run: spoof browser --apply"; exit 1; }
+  local chip; chip=$(browser_bin)
+  [ -n "$chip" ] || { err "no helium binary"; exit 1; }
+  local tmp; tmp=$(mktemp -d /tmp/spoof-probe.XXXXXX)
+  cat > "$tmp/probe.html" <<'HTML'
+<!doctype html><meta charset="utf-8"><title>probe</title><pre id="o">running</pre>
+<script>
+const o = [];
+const p = (k, v) => o.push(k.padEnd(28) + JSON.stringify(v));
+const safe = (f) => { try { return f(); } catch (e) { return "ERR " + e.name; } };
+const out = () => { document.getElementById("o").textContent = o.join("\n"); };
+(async () => {
+  p("userAgent", navigator.userAgent);
+  p("platform", navigator.platform);
+  p("vendor", navigator.vendor);
+  p("languages", navigator.languages);
+  p("cores/memory", [navigator.hardwareConcurrency, navigator.deviceMemory]);
+  p("touch", navigator.maxTouchPoints);
+  p("webdriver", navigator.webdriver);
+  p("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone);
+  p("screen", [screen.width, screen.height, devicePixelRatio]);
+  p("uaData", navigator.userAgentData && navigator.userAgentData.platform);
+  p("uaData.brands", navigator.userAgentData && navigator.userAgentData.brands);
+  p("uaData.entropy", await safe(() => navigator.userAgentData.getHighEntropyValues(
+    ["platformVersion","architecture","bitness","model","formFactors","uaFullVersion","fullVersionList","wow64"])));
+  p("perm.geolocation", await safe(() => navigator.permissions.query({name:"geolocation"}).then(r => r.state)));
+  p("perm.xr", await safe(() => navigator.permissions.query({name:"xr-spatial-tracking"}).then(r => r.state)));
+  p("geo", await safe(() => new Promise(r => navigator.geolocation.getCurrentPosition(
+    g => r([g.coords.latitude, g.coords.longitude, g.coords.accuracy]), e => r("ERR " + e.code)))));
+  p("xr.immersive", await safe(() => navigator.xr.isSessionSupported("immersive-vr")));
+  p("gl", safe(() => { const c = document.createElement("canvas").getContext("webgl");
+    const d = c.getExtension("WEBGL_debug_renderer_info");
+    return [c.getParameter(0x9245), c.getParameter(0x9246)]; }));
+  p("battery", await safe(() => navigator.getBattery().then(b => [b.level, b.charging])));
+  p("connection", safe(() => ({ t: navigator.connection.type, r: navigator.connection.rtt, d: navigator.connection.downlink })));
+  p("devices", await safe(() => navigator.mediaDevices.enumerateDevices().then(d => d.length)));
+  p("usb/hid/serial", ["usb","hid","serial"].map(k => typeof navigator[k]));
+  p("worker", await safe(() => new Promise(r => {
+    const w = new Worker(URL.createObjectURL(new Blob(["postMessage([navigator.userAgent,navigator.platform])"])));
+    w.onmessage = e => r(e.data); })));
+  const rtc = await safe(() => new Promise(res => {
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    pc.createDataChannel("x"); pc.onicecandidate = e => { if (!e.candidate) res("none"); };
+    pc.createOffer().then(o => pc.setLocalDescription(o));
+    setTimeout(() => res("timeout"), 3000);
+  }));
+  p("rtc.candidate", rtc);
+  out();
+})();
+</script>
+HTML
+  local port=8799
+  while ss -ltn 2>/dev/null | grep -q ":$port "; do port=$((port+1)); done
+  ( cd "$tmp" && exec python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1 ) &
+  local spid=$!
+  sleep 1
+  timeout 90 "$chip" --headless=new --no-sandbox --disable-gpu \
+    --disable-features=DisableLoadExtensionCommandLineSwitch \
+    --user-data-dir="$tmp/p" --load-extension="$base/ext" \
+    --user-agent="$(cat "$base/ua")" --lang=en-US --window-size=1920,1080 \
+    --virtual-time-budget=9000 --dump-dom "http://127.0.0.1:$port/probe.html" 2>/dev/null > "$tmp/dom.html"
+  kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+  awk '/<pre id="o">/{f=1; sub(/.*<pre id="o">/,"")} f && /<\/pre>/{sub(/<\/pre>.*/,""); print; exit} f' "$tmp/dom.html" \
+    | sed 's/&quot;/"/g; s/&amp;/\&/g; s/&lt;/</g; s/&gt;/>/g; s/&#39;/'"'"'/g'
+  rm -rf "$tmp"
+}
+
+browser_launch_args() { # <base> <ua> [url]
+  local base=$1 ua=$2 url=${3:-}
+  local args=(--user-data-dir="$base/profile" --load-extension="$base/ext" --user-agent="$ua"
+    --lang=en-US --no-first-run --no-default-browser-check
+    --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+    --no-pings --window-size=1920,1080 --process-per-site
+    --disable-background-networking --disable-component-update --disable-default-apps
+    --disable-sync --disable-domain-reliability --disable-breakpad --disable-client-side-phishing-detection
+    --metrics-recording-only --disk-cache-size=268435456
+    --disable-features=DisableLoadExtensionCommandLineSwitch,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions)
+  [ -n "$url" ] && args+=("$url")
+  printf '%s\0' "${args[@]}"
+}
+
+cmd_browser() {
+  local action=plan lat="" lon="" acc="" url="" apply=0 fresh=0 nolaunch=0
+  local passthru=()
+  case "${1:-}" in
+    revert) action=revert; shift ;;
+    status) action=status; shift ;;
+    probe)  action=probe;  shift ;;
+    exec)   action=exec; shift; passthru=("$@"); set -- ;;
+  esac
+  # Wrapper launch: no chatter on the terminal, only real errors.
+  [ "$action" = exec ] && { hdr() { :; }; say() { :; }; ok() { :; }; warn() { :; }; }
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lat) lat=$2; shift 2 ;;
+      --lon) lon=$2; shift 2 ;;
+      --acc) acc=$2; shift 2 ;;
+      --url) url=$2; shift 2 ;;
+      --apply) apply=1; shift ;;
+      --fresh) fresh=1; shift ;;
+      --no-launch) nolaunch=1; shift ;;
+      *) err "unknown flag $1"; exit 2 ;;
+    esac
+  done
+
+  local base; base=$(browser_base)
+  case "$action" in
+    status)
+      hdr "browser session (VR)"
+      say "profile     $( [ -d "$base/profile" ] && echo "$base/profile" || echo 'not created' )"
+      say "extension   $( [ -f "$base/ext/manifest.json" ] && echo "$base/ext" || echo 'not installed' )"
+      say "user-agent  $(cat "$base/ua" 2>/dev/null || echo -)"
+      say "position    $(cat "$base/pos" 2>/dev/null || echo -)  acc $(cat "$base/acc" 2>/dev/null || echo -) m"
+      say ""
+      say "launch: spoof browser --apply    fingerprint: spoof browser probe"
+      say "remove: spoof browser revert"
+      return ;;
+    revert)
+      if [ -f "$base/.spoof-browser" ]; then rm -rf "$base" && ok "removed $base"
+      else warn "nothing to remove at $base"; fi
+      return ;;
+    probe)
+      hdr "browser fingerprint (headless)"
+      browser_probe
+      return ;;
+  esac
+
+  if [ -z "$lat" ] || [ -z "$lon" ]; then
+    [ -r /etc/geolocation ] && { lat=${lat:-$(sed -n 1p /etc/geolocation)}; lon=${lon:-$(sed -n 2p /etc/geolocation)}; acc=${acc:-$(sed -n 4p /etc/geolocation)}; }
+    [ -n "$lat" ] || { lat=$(sed -n 1p "$base/pos" 2>/dev/null | cut -d, -f1); lon=$(sed -n 1p "$base/pos" 2>/dev/null | cut -d, -f2 | tr -d ' '); }
+    [ -n "$acc" ] || acc=$(cat "$base/acc" 2>/dev/null)
+  fi
+  lat=${lat:-47.3769}; lon=${lon:-8.5417}; acc=${acc:-$BROWSER_ACC_DEFAULT}
+  local ua; ua=$(browser_ua)
+
+  hdr "browser session plan"
+  say "profile     $base/profile   ($( [ $fresh = 1 ] && echo 'wiped on this launch' || echo 'persistent: cookies and consent survive' ))"
+  say "extension   $base/ext   (UA + client hints + WebGL + devices + WebXR)"
+  say "user-agent  $ua"
+  say "position    $lat, $lon  acc $acc m"
+  # exec = launched by the Helium wrapper: stay quiet, materialize, hand over.
+  [ "$action" = exec ] || [ $apply = 1 ] || { warn "dry run - add --apply  (--fresh wipes the profile)"; return 0; }
+
+  local chip; chip=$(browser_bin)
+  [ -n "$chip" ] || { err "no helium binary found"; exit 1; }
+
+  mkdir -p "$base"
+  browser_write_ext "$base" "$lat" "$lon" "$ua" "$acc"
+  # A root run leaves root-owned files behind and the next user launch cannot
+  # rewrite ua/pos/acc. Hand the tree back to whoever launched it.
+  if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then chown -R "$SUDO_USER": "$base" 2>/dev/null; fi
+  ok "session materialized at $base"
+
+  if [ $fresh = 1 ]; then rm -rf "$base/profile" && ok "profile wiped (--fresh)"
+  else ok "profile kept: $(du -sh "$base/profile" 2>/dev/null | cut -f1 || echo new)"; fi
+  [ $nolaunch = 1 ] && { ok "not launched (--no-launch) - run helium yourself with: --user-data-dir=$base/profile --load-extension=$base/ext --user-agent=\"$ua\""; return 0; }
+  local args=(); while IFS= read -r -d '' a; do args+=("$a"); done < <(browser_launch_args "$base" "$ua" "$url")
+
+  if [ "$action" = exec ]; then
+    exec "$chip" "${args[@]}" "${passthru[@]}"
+  fi
+  if [ "$(id -u)" = 0 ]; then
+    local u=${SUDO_USER:-root} envs=(HOME="$(browser_home)")
+    [ -n "${DISPLAY:-}" ]         && envs+=("DISPLAY=$DISPLAY")
+    [ -n "${WAYLAND_DISPLAY:-}" ] && envs+=("WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
+    [ -n "${XAUTHORITY:-}" ]      && envs+=("XAUTHORITY=$XAUTHORITY")
+    runuser -u "$u" -- env "${envs[@]}" setsid "$chip" "${args[@]}" >/dev/null 2>&1 </dev/null &
+  else
+    setsid "$chip" "${args[@]}" >/dev/null 2>&1 </dev/null &
+  fi
+  ok "launched"
+}
+
+# ---------- helium wrapper ----------
+# Opening Helium (launcher, keybind, `helium-browser` in a shell) runs the
+# spoofed session with no manual step. SPOOF_PLAIN=1 or `spoof wrap off` gives
+# the stock browser back.
+wr_path() { printf '%s/.local/bin/helium-browser' "$(browser_home)"; }
+wr_fb()   { printf '%s/.local/bin/freebuff' "$(browser_home)"; }
+
+# freebuff stays off the tunnel: its own slice, returned on by nft in all three
+# chains. Slice path is fixed, so the rule works before the app ever starts.
+fb_slice() { local u=${SUDO_UID:-$(id -u)}; printf '%s' "user.slice/user-$u.slice/user@$u.service/freebuff.slice"; }
+
+cmd_wrap() {
+  local action=${1:-status} apply=0 p fb real self lvl fbs
+  while [ $# -gt 0 ]; do case "$1" in
+    status|on|off) action=$1; shift ;;
+    --apply) apply=1; shift ;;
+    *) err "usage: spoof wrap [status|on|off] [--apply]"; exit 2 ;;
+  esac; done
+
+  p=$(wr_path); fb=$(wr_fb); real=$(browser_bin); fbs=$(fb_slice)
+  case "$action" in
+    status)
+      hdr "app wrappers"
+      say "helium      $( [ -x "$p" ] && echo "$p  -> spoofed Quest 3 session" || echo 'not installed (stock helium)' )"
+      say "resolves    $(command -v helium-browser 2>/dev/null || echo -)"
+      say "real        ${real:-not found}"
+      say "bypass      SPOOF_PLAIN=1 helium-browser"
+      say "freebuff    $( grep -q 'freebuff.slice' "$fb" 2>/dev/null && echo "$fb  -> direct (no tor)" || { [ -e "$fb" ] && echo "$fb  -> stock shim (rides the tunnel)" || echo 'absent (rides the tunnel)'; } )"
+      say "carve-out   $( { cat "$DIRECT_CONF" 2>/dev/null || sudo -n cat "$DIRECT_CONF" 2>/dev/null; } | grep -qF "$fbs" && echo "$fbs" || echo 'not recorded - rule inactive' )"
+      return ;;
+    off)
+      if [ -e "$p" ]; then rm -f "$p" && ok "removed $p"; else warn "nothing at $p"; fi
+      if [ -x "$fb" ] && grep -q 'freebuff.slice' "$fb" 2>/dev/null; then
+        printf '#!/usr/bin/env bash\nexec /usr/bin/freebuff "$@"\n' > "$fb" && chmod 0755 "$fb" && ok "freebuff shim reverted"
+      fi
+      if [ "$(id -u)" = 0 ]; then rm -f "$DIRECT_CONF" && ok "carve-out removed (re-apply nft: spoof tor on --apply)"; fi
+      return ;;
+  esac
+
+  [ -n "$real" ] || { err "no helium binary found"; exit 1; }
+  self=$(command -v spoof 2>/dev/null); self=${self:-$(readlink -f "$0")}
+  lvl=$(awk -F/ '{print NF}' <<<"$fbs")
+  hdr "app wrapper plan"
+  say "helium      $p  ->  $self browser exec   (real: $real)"
+  say "freebuff    $fb  ->  systemd-run --user --scope --slice=freebuff.slice /usr/bin/freebuff"
+  say "carve-out   socket cgroupv2 level $lvl \"$fbs\" return  (pre, dns, leak)"
+  [ $apply = 1 ] || { warn "dry run - add --apply  (run with sudo to also arm the freebuff carve-out)"; return 0; }
+
+  mkdir -p "$(dirname "$p")"
+  cat > "$p" <<WRAP
+#!/usr/bin/env bash
+# Installed by: spoof wrap on   (remove with: spoof wrap off)
+# Opening helium runs the spoofed Quest 3 session. Real browser: $real
+[ -n "\${SPOOF_PLAIN:-}" ] && exec "$real" "\$@"
+"$self" browser exec "\$@" || exec "$real" "\$@"
+WRAP
+  chmod 0755 "$p"
+  ok "installed $p"
+
+  [ -f "$fb" ] && [ ! -f "$fb.pre-spoof" ] && cp -p "$fb" "$fb.pre-spoof"
+  cat > "$fb" <<FBSHIM
+#!/usr/bin/env bash
+# Installed by: spoof wrap on   (remove with: spoof wrap off)
+# freebuff runs in its own slice, outside the tor redirect.
+systemd-run --user --scope --quiet --slice=freebuff.slice /usr/bin/freebuff "\$@"; rc=\$?
+[ "\$rc" -ne 127 ] && exit "\$rc"      # 127 = systemd-run itself unavailable
+exec /usr/bin/freebuff "\$@"
+FBSHIM
+  chmod 0755 "$fb"
+  ok "installed $fb"
+
+  if [ "$(id -u)" = 0 ]; then
+    mkdir -p /etc/spoof
+    printf '%s %s\n' "$lvl" "$fbs" > "$DIRECT_CONF"; chmod 600 "$DIRECT_CONF"
+    [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER": "$p" "$fb" 2>/dev/null
+    local tu; tu=$(tor_user); tu=${tu:-tor}
+    nft delete table $NFT_FAMILY $NFT_TABLE 2>/dev/null
+    if nft_rules "$tu" | nft -f -; then ok "nft reloaded: freebuff direct, tor for everything else"
+    else err "nft load failed - run: sudo spoof tor on --apply"; fi
+  else
+    warn "not root - carve-out not armed; run: sudo spoof wrap on --apply"
+  fi
+  hash -r 2>/dev/null
+}
+
+# ---------- one-shot bring-up ----------
+# Every layer to its default, then persist + boot. Identity and location are
+# applied only when they are not already at the default: a second run must not
+# re-mint machine-id or rotate the MAC.
+cmd_all() {
+  local apply=0 persona=oculus
+  while [ $# -gt 0 ]; do case "$1" in
+    --persona) persona=$2; shift 2 ;;
+    --apply) apply=1; shift ;;
+    *) err "unknown flag $1"; exit 2 ;;
+  esac; done
+
+  persona_defaults "$persona"
+  hdr "full stack"
+  say "layers      identity, location, tor, dmi, browser, wrap, persist, boot"
+  say "defaults    persona $persona -> $P_HOST, Europe/Zurich, 47.3769/8.5417"
+  say "            exit pin $(exit_pin | tr '[:lower:]' '[:upper:]')   (every layer on)"
+  [ $apply = 1 ] || { warn "dry run - add --apply"; return 0; }
+  need_root
+
+  if [ "$(hostnamectl --static 2>/dev/null)" = "$P_HOST" ]; then
+    ok "identity   already $P_HOST - left as is"
+  else cmd_identity --persona "$persona" --apply; fi
+
+  if [ "$(readlink -f /etc/localtime | sed 's#.*/zoneinfo/##')" = "Europe/Zurich" ] && [ -s /etc/geolocation ]; then
+    ok "location   already Europe/Zurich - left as is"
+  else cmd_location --tz Europe/Zurich --lat 47.3769 --lon 8.5417 --geo --apply; fi
+
+  cmd_tor on --apply
+  cmd_dmi apply
+  cmd_browser --no-launch --apply
+  cmd_wrap on --apply
+  cmd_persist on --apply
+  cmd_boot
+  say ""
+  say "verify: spoof check    undo: sudo spoof revert all"
+}
+# ---------- leak check ----------
+cmd_check() {
+  local fail=0
+  hdr "leak / egress check"
+
+  systemctl is-active tor >/dev/null 2>&1 && ok "tor active" || { err "tor inactive"; fail=1; }
+  tor_has_block && ok "transparent torrc block" || { err "no transparent block"; fail=1; }
+  nft_has_table && ok "nft table $NFT_TABLE present" || { err "nft table absent"; fail=1; }
+  if proxy_cgroup >/dev/null; then
+    proxy_exempt && ok "inference proxy exempt (direct, no tor hop)" \
+      || { err "inference proxy captured by tor - model calls will stall"; fail=1; }
+  fi
+  if grep -q 'freebuff.slice' "$(browser_home)/.local/bin/freebuff" 2>/dev/null; then
+    [ "$(nft_table_text | grep -c 'freebuff.slice')" -gt 0 ] && ok "freebuff exempt (direct, no tor hop)" \
+      || { err "freebuff shim installed but carve-out missing - sudo spoof wrap on --apply"; fail=1; }
+  fi
+
+  getent hosts example.com >/dev/null 2>&1 && ok "dns resolves (redirected to DNSPort)" || { err "dns broken"; fail=1; }
+
+  local before after
+  before=$(nft_leak_packets); before=${before:-0}
+  if ping -c 2 -W 2 1.1.1.1 >/dev/null 2>&1; then err "icmp to 1.1.1.1 answered - not transparent"; fail=1
+  else ok "icmp dropped"; fi
+  after=$(nft_leak_packets); after=${after:-0}
+  if [ "$after" -gt "$before" ] 2>/dev/null; then ok "leak chain counted $((after-before)) dropped packet(s)"
+  else warn "leak counter did not move (before $before after $after)"; fi
+
+  local gw; gw=$(ip route show default | awk '{print $3; exit}')
+  [ -n "$gw" ] && { ping -c 1 -W 2 "$gw" >/dev/null 2>&1 && ok "lan gateway $gw reachable (exempt)" || warn "lan gateway $gw unreachable"; }
+
+  ip -6 route show default 2>/dev/null | grep -q . \
+    && { err "ipv6 default route present - v6 egress uncovered"; fail=1; } \
+    || ok "no ipv6 default route"
+
+  local g ip iso tz pin
+  g=$(egress_json --fresh)
+  if [ -z "$g" ]; then err "ifconfig.co gave no answer through the tunnel"; fail=1; else
+    ip=$(printf '%s' "$g"  | grep -o '"ip":[^,]*'           | head -1 | cut -d'"' -f4)
+    iso=$(printf '%s' "$g" | grep -o '"country_iso":[^,]*'  | head -1 | cut -d'"' -f4)
+    tz=$(printf '%s' "$g"  | grep -o '"time_zone":[^,]*'    | head -1 | cut -d'"' -f4)
+    ok "exit $ip  ${iso:-?}  ${tz:-?}"
+    pin=$(exit_pin)
+    if [ -n "$pin" ]; then
+      [ "${iso,,}" = "${pin,,}" ] && ok "exit country matches pin ${pin^^}" \
+        || { err "exit country ${iso:-?} != pin ${pin^^}"; fail=1; }
+    fi
+  fi
+
+  g=$(tor_flag_json --fresh)
+  printf '%s' "$g" | grep -q '"IsTor":true' && ok "circuit flagged as tor" \
+    || { err "circuit not flagged: ${g:-no answer}"; fail=1; }
+
+  local tzl; tzl=$(readlink -f /etc/localtime | sed 's#.*/zoneinfo/##')
+  say "local tz    $tzl"
+  [ -n "$tz" ] && { [ "$tz" = "$tzl" ] && ok "timezone matches exit country" || warn "timezone $tzl != exit $tz"; }
+
+  say ""
+  [ $fail = 0 ] && ok "no leaks found" || err "$fail check(s) failed"
+  return $fail
+}
+
+# ---------- boot autoload ----------
+# What a reboot wipes: the MAC and the nft table. Hostname, machine-id,
+# timezone, /etc/geolocation and the torrc block all persist on their own.
+PERSIST_CONF=/etc/spoof/boot-state
+PERSIST_UNIT=/etc/systemd/system/spoof-boot.service
+
+cmd_boot() {
+  need_root
+  [ -r "$PERSIST_CONF" ] || { warn "no $PERSIST_CONF - nothing to reapply"; exit 0; }
+  hdr "boot layer"
+  local k a b
+  while read -r k a b; do
+    case "$k" in
+      mac)
+        if [ -d "/sys/class/net/$a" ]; then
+          if ip link set dev "$a" address "$b" 2>/dev/null; then ok "mac $a -> $b"; else warn "mac $a left unchanged"; fi
+        fi ;;
+      exit) EXIT_CC=${a,,} ;;
+    esac
+  done < "$PERSIST_CONF"
+
+  if [ -d "$DMI_DIR" ]; then dmi_mount_all; fi
+
+  if grep -qF "$TOR_BEGIN" "$TORRC" 2>/dev/null; then
+    local tu; tu=$(tor_user); tu=${tu:-tor}
+    nft delete table $NFT_FAMILY $NFT_TABLE 2>/dev/null
+    if nft_rules "$tu" | nft -f -; then ok "nft redirect active"; else err "nft load failed"; fi
+    # tor.service has already read the same torrc at boot; restarting it there
+    # only tears down a working circuit. Restart solely when it is not up.
+    if systemctl is-active tor >/dev/null 2>&1; then ok "tor already active$( [ -n "${EXIT_CC:-}" ] && printf ' (exit %s)' "${EXIT_CC^^}" )"
+    elif systemctl restart tor; then ok "tor started$( [ -n "${EXIT_CC:-}" ] && printf ' (exit %s)' "${EXIT_CC^^}" )"
+    else warn "tor start failed - network may not be up yet"; fi
+  else
+    warn "no transparent block in torrc - tor layer skipped"
+  fi
+}
+
+cmd_persist() {
+  local action=${1:-status}
+  case "$action" in
+    status)
+      hdr "boot autoload"
+      say "unit        $( [ -f "$PERSIST_UNIT" ] && systemctl is-enabled spoof-boot.service 2>/dev/null || echo 'not installed' )"
+      say "state       $( [ -r "$PERSIST_CONF" ] && echo "$PERSIST_CONF" || echo none )"
+      [ -r "$PERSIST_CONF" ] && sed 's/^/  /' "$PERSIST_CONF"
+      return ;;
+    off)
+      need_root
+      systemctl disable --now spoof-boot.service 2>/dev/null && ok "spoof-boot disabled"
+      rm -f "$PERSIST_UNIT" "$PERSIST_CONF" /etc/spoof/proxy-cgroup "$DIRECT_CONF"
+      systemctl daemon-reload
+      ok "unit and state removed"
+      return ;;
+    on) shift ;;
+    *) err "usage: spoof persist [status|on|off] [--apply]"; exit 2 ;;
+  esac
+  local apply=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --apply) apply=1; shift ;;
+    *) err "unknown flag $1"; exit 2 ;;
+  esac; done
+
+  hdr "boot autoload plan"
+  say "unit        $PERSIST_UNIT  (oneshot, runs: spoof boot)"
+  say "state       $PERSIST_CONF  (mac per wired link + tor exit pin)"
+  local i n
+  local addr
+  for i in /sys/class/net/*; do
+    n=${i##*/}; addr=$(cat "$i/address" 2>/dev/null)
+    [ "$n" = lo ] && continue; [ -d "$i/wireless" ] && continue
+    [ "${#addr}" = 17 ] || continue          # skip pseudo links (tunl0, sit0)
+    say "  mac $n $addr"
+  done
+  say "  exit $(exit_pin | tr '[:lower:]' '[:upper:]')"
+  [ $apply = 1 ] || { warn "dry run - add --apply"; return 0; }
+  need_root
+
+  mkdir -p /etc/spoof && chmod 700 /etc/spoof
+  {
+    echo "# everything-spoofer boot state - 'spoof boot' re-applies these after a reboot"
+    for i in /sys/class/net/*; do
+      n=${i##*/}; addr=$(cat "$i/address" 2>/dev/null)
+      [ "$n" = lo ] && continue; [ -d "$i/wireless" ] && continue
+      [ "${#addr}" = 17 ] || continue
+      echo "mac $n $addr"
+    done
+    n=$(exit_pin); [ -n "$n" ] && echo "exit $n"
+  } > "$PERSIST_CONF"
+  chmod 600 "$PERSIST_CONF"
+  local pcg
+  if pcg=$(proxy_cgroup); then printf '%s\n' "$pcg" > /etc/spoof/proxy-cgroup; chmod 600 /etc/spoof/proxy-cgroup; fi
+  # Keep the freebuff carve-out across boots (harmless when the shim is absent).
+  local fbs; fbs=$(fb_slice)
+  printf '%s %s\n' "$(awk -F/ '{print NF}' <<<"$fbs")" "$fbs" > "$DIRECT_CONF"; chmod 600 "$DIRECT_CONF"
+
+  cat > "$PERSIST_UNIT" <<'UNIT'
+[Unit]
+Description=everything-spoofer boot layer (mac, nft redirect, tor exit pin)
+After=network-online.target tor.service
+Wants=network-online.target tor.service
+Before=graphical.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/spoof boot
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable spoof-boot.service && ok "spoof-boot enabled"
+  say "check: systemctl status spoof-boot    remove: spoof persist off"
+}
+
+# ---------- panic / revert ----------
+cmd_revert() {
+  need_root
+  local what=${1:-all}
+  case "$what" in
+    tor)   cmd_tor off ;;
+    all)
+      if [ -d "$DMI_DIR" ]; then dmi_mount_all; fi
+
+  if grep -qF "$TOR_BEGIN" "$TORRC" 2>/dev/null; then
+        sed -i '/^# >>> everything-spoofer$/,/^# <<< everything-spoofer$/d' "$TORRC"; systemctl restart tor 2>/dev/null
+      fi
+      nft delete table $NFT_FAMILY $NFT_TABLE 2>/dev/null
+      dmi_umount_all 2>/dev/null; rm -rf "$DMI_DIR"
+      systemctl disable --now spoof-boot.service 2>/dev/null
+      rm -f "$PERSIST_UNIT" "$PERSIST_CONF" /etc/spoof/proxy-cgroup "$DIRECT_CONF"; rmdir /etc/spoof 2>/dev/null; systemctl daemon-reload
+      systemctl disable --now spoof-nmea.service 2>/dev/null
+      rm -f /etc/systemd/system/spoof-nmea.service /usr/local/lib/everything-spoofer/nmea-feed.py
+      local bb; bb=$(browser_base)
+      [ -f "$bb/.spoof-browser" ] && { rm -rf "$bb"; say "removed $bb"; }
+      restore_all
+      ;;
+    identity|location) restore_all "$what" ;;
+    *) err "usage: spoof revert [all|identity|location|tor]"; exit 2 ;;
+  esac
+}
+
+usage() {
+  cat <<'EOF'
+everything-spoofer - one CLI, every change reversible
+
+  spoof status
+  spoof check                 # leak battery: tor flag, exit country, DNS, ICMP, IPv6
+  spoof all [--persona oculus|generic] [--apply]
+                              # every layer to its default in one command, then
+                              # persist + boot; identity/location only if unset
+  spoof identity [--persona oculus|generic] [--hostname H] [--mac] [--force-wifi]
+                 [--apply]
+  spoof location [--tz Zone/City] [--lat N --lon N] [--geo]
+                 [--install-geoclue] [--apply]
+  spoof tor [on|off|status] [--exit CC] [--apply]
+  spoof browser [status] [--lat N --lon N] [--acc M] [--url URL] [--fresh] [--apply] [--no-launch]
+                # VR session: Quest 3 UA + client hints + geolocation + WebXR
+                # profile persists (cookies/consent); --fresh wipes it
+                # launches helium-browser; --no-launch only materializes the profile
+  spoof browser probe         # headless fingerprint of the live session
+  spoof browser revert
+  spoof wrap [status|on|off] [--apply]
+                              # ~/.local/bin/helium-browser shim: opening helium
+                              # runs the spoofed session automatically
+                              # bypass: SPOOF_PLAIN=1 helium-browser
+  spoof persist [status|on|off] [--apply]
+                              # autoload mac + nft + tor exit at boot
+  spoof boot                  # what the boot unit runs (root)
+  spoof dmi [status|apply|revert]   # firmware identity via bind mounts (reversible)
+  spoof revert [all|identity|location|tor]
+  spoof panic                 # tor off, nft off, module out, everything restored
+
+every mutating command is a dry run until --apply.
+backups: /var/backups/everything-spoofer/<timestamp>/
+EOF
+}
+
+case "${1:-}" in
+  status)   shift; cmd_status ;;
+  check)    shift; cmd_check "$@" ;;
+  identity) shift; cmd_identity "$@" ;;
+  location) shift; cmd_location "$@" ;;
+  tor)      shift; cmd_tor "$@" ;;
+  dmi)      shift; cmd_dmi "$@" ;;
+  all)      shift; cmd_all "$@" ;;
+  browser|vr) shift; cmd_browser "$@" ;;
+  wrap)     shift; cmd_wrap "$@" ;;
+  persist)  shift; cmd_persist "$@" ;;
+  boot)     shift; cmd_boot ;;
+  revert)   shift; cmd_revert "$@" ;;
+  panic)    cmd_revert all ;;
+  ""|-h|--help|help) usage ;;
+  *) err "unknown command: $1"; usage; exit 2 ;;
+esac

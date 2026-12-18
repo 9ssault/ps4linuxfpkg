@@ -17,12 +17,22 @@ MAGIC = b"070701"
 HEADER_SIZE = 110
 TRAILER = "TRAILER!!!"
 
-# Offset of the "run_hooks autoinstall" insertion point inside init.
-INIT_ANCHOR = b"run_hooks ps4hdd_open\nfi\n"
-INIT_INSERT = (
-    b"run_hooks ps4hdd_open\nfi\n\n"
-    b"# ps4-linux-installer: unattended install, only when a job is queued.\n"
-    b"run_hooks autoinstall\n"
+# Insertion points in init, tried in order. First is thebe-initramfs
+# (gaycorp/thebe-initramfs), then the older GayCorp initramfs-ps4 layout.
+INIT_ANCHORS = (
+    (
+        b"readBootArgs\n\nmountInstall\n",
+        b"readBootArgs\n\n"
+        b"# ps4-linux-installer: unattended install, only when a job is queued.\n"
+        b"run_hooks autoinstall\n\n"
+        b"mountInstall\n",
+    ),
+    (
+        b"run_hooks ps4hdd_open\nfi\n",
+        b"run_hooks ps4hdd_open\nfi\n\n"
+        b"# ps4-linux-installer: unattended install, only when a job is queued.\n"
+        b"run_hooks autoinstall\n",
+    ),
 )
 
 
@@ -176,16 +186,19 @@ def cmd_patch(src, dst, auto_script, hook_script, rescue_script=None):
     if init is None:
         raise SystemExit("init not found in %s" % src)
 
-    if INIT_INSERT in init.data:
+    if b"run_hooks autoinstall" in init.data:
         print("init already patched")
     else:
-        if INIT_ANCHOR not in init.data:
+        for anchor, insert in INIT_ANCHORS:
+            if anchor in init.data:
+                init.data = init.data.replace(anchor, insert, 1)
+                print("patched init")
+                break
+        else:
             raise SystemExit(
-                "init layout changed upstream: anchor '%s' not found. "
-                "Update INIT_ANCHOR in scripts/initramfs_tool.py." % INIT_ANCHOR.decode().strip()
+                "init layout changed upstream: no known anchor found. "
+                "Update INIT_ANCHORS in scripts/initramfs_tool.py."
             )
-        init.data = init.data.replace(INIT_ANCHOR, INIT_INSERT, 1)
-        print("patched init")
 
     with open(auto_script, "rb") as fp:
         auto_data = fp.read()

@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/GayCorp/initramfs-ps4/releases/download/latest/initramfs.cpio.gz}"
+UPSTREAM_URL="${UPSTREAM_URL:-https://gitlab.com/gaycorp/thebe-initramfs/-/releases/latest/downloads/initramfs.cpio.gz}"
 CACHE=".cache/upstream-initramfs.cpio.gz"
 OUT="assets/initramfs.cpio.gz"
 

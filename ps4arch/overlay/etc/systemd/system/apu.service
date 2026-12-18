@@ -1,0 +1,23 @@
+[Unit]
+Description=APU thermal and power daemon (PS4 platform)
+Documentation=file:/usr/local/share/apu/README.md
+After=multi-user.target
+Before=ps4-thermal-guard.service
+Conflicts=ps4-thermal-guard.service
+
+[Service]
+Type=simple
+# The TUI is unprivileged and asks for changes by dropping command.json here.
+RuntimeDirectory=apu
+RuntimeDirectoryMode=0777
+StateDirectory=apu
+StateDirectoryMode=0755
+ExecStart=/usr/local/bin/apu daemon
+Restart=always
+RestartSec=3
+# Must outrank the desktop for a thermal cap to land on time.
+Nice=-5
+IOWeight=200
+
+[Install]
+WantedBy=multi-user.target

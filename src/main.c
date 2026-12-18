@@ -24,6 +24,7 @@
 
 /* Patched initramfs: identical to upstream until a ps4li.conf job is present. */
 #define INITRAMFS_LOCAL   "/app0/assets/initramfs.cpio.gz"
+#define BUNDLED_DISTRO    "/app0/assets/distro.tar.xz"
 
 #define INTERNAL_BOOTDIR "/data/linux/boot"
 /* The PS4 mounts /user/system read-only while the console is running (writes
@@ -31,6 +32,8 @@
  * next to the boot files on /data instead. The initramfs looks there. */
 #define INTERNAL_DISTRO  "/data/linux/distro.tar.xz"
 #define INTERNAL_SYSDIR  "/user/system/boot"
+/* PS4-side view of the initramfs path /ps4hdd/app/linux.img. */
+#define INTERNAL_IMAGE_APP "/user/app/linux.img"
 
 #define INSTALL_VRAM_MB 1024
 #define MAX_TARGETS 9
@@ -69,6 +72,8 @@ typedef enum {
     SCR_DISTRO,
     SCR_CONFIRM,
     SCR_OPTIONS,
+    SCR_DELETE,
+    SCR_DELETE_CONFIRM,
     SCR_WORK,
     SCR_DONE,
     SCR_ERROR
@@ -122,6 +127,7 @@ static unsigned long long g_work_done;
 static int g_dirty = 1;
 static unsigned long long g_work_total;
 static char g_work_file[160];
+static const char *g_done_title = "Installation queued";
 static char g_work_note[160];
 static unsigned long long g_work_last_render;
 
@@ -583,15 +589,17 @@ static void draw_list(int sel, const char *const *labels, const char *const *det
 
 static void render_home(void)
 {
-    static const char *labels[4] = {
+    static const char *labels[5] = {
         "Install Linux",
         "Boot Linux",
+        "Delete current build",
         "Options",
         "Quit"
     };
-    static const char *details[4] = {
+    static const char *details[5] = {
         "Fetch the kernel, initramfs and distro, then install and boot automatically",
         "Start an installation that already exists, using your saved VRAM setting",
+        "Remove the installed Linux: boot files, the staged archive and the internal image",
         "Automatic install, VRAM, filesystem, size, boot arguments",
         "Close the installer"
     };
@@ -602,7 +610,7 @@ static void render_home(void)
            "Everything the tutorial asks you to copy around, done in one pass.",
            0, 0);
 
-    draw_list(g_menu_sel, labels, details, 4, y, 96, 34, 22);
+    draw_list(g_menu_sel, labels, details, 5, y, 96, 34, 22);
 
     /* Environment strip */
     y = FRAME_H - 214;
@@ -678,7 +686,10 @@ static void render_distro(void)
     for (int i = 0; i < DISTRO_COUNT; i++) {
         char size[32];
 
-        if (DISTROS[i].size) {
+        if (DISTROS[i].bundled && fs_exists(BUNDLED_DISTRO)) {
+            fmt_size(size, sizeof(size), (unsigned long long)fs_size(BUNDLED_DISTRO));
+            snprintf(detail[i], sizeof(detail[i]), "%s  -  %s", DISTROS[i].detail, size);
+        } else if (DISTROS[i].size) {
             fmt_size(size, sizeof(size), DISTROS[i].size);
             snprintf(detail[i], sizeof(detail[i]), "%s  -  %s", DISTROS[i].detail, size);
         } else {
@@ -750,12 +761,18 @@ static void render_confirm(void)
     y += 54;
 
     need = d->size ? d->size + (64ULL * 1024ULL * 1024ULL) : 0;
+    if (d->bundled) {
+        long long bsz = fs_size(BUNDLED_DISTRO);
+        need = bsz > 0 ? (unsigned long long)bsz + (64ULL * 1024ULL * 1024ULL) : 0;
+    }
     free_bytes = target_free(t);
     free_text(free_s, sizeof(free_s), free_bytes);
 
     ui_text_b(120, y, 30, C_DIM, "Space");
     if (need == 0) {
-        ui_text(480, y, 30, C_TEXT, "archive comes from the USB drive (%s free)", free_s);
+        ui_text(480, y, 30, C_TEXT, d->bundled
+                ? "bundled distro missing from the package"
+                : "archive comes from the USB drive (%s free)", free_s);
     } else {
         fmt_size(need_s, sizeof(need_s), need);
         ui_text(480, y, 30, (free_bytes < 0 || (unsigned long long)free_bytes < need) ? C_ERROR : C_TEXT,
@@ -764,7 +781,7 @@ static void render_confirm(void)
 
     y += 84;
 
-    if (!d->url)
+    if (!d->url && !d->bundled)
         ui_text(120, y, 24, C_WARN,
                 "CachyOS is not downloadable here: put its .tar.xz in the USB root first.");
 
@@ -841,6 +858,77 @@ static void render_options(void)
     footer("Up/Down Move     Left/Right Change     X or O Back");
 }
 
+/* ------------------------------------------------------------ delete build --- */
+
+static const char *delete_bootdir(const Target *t)
+{
+    return t->internal ? INTERNAL_BOOTDIR : t->path;
+}
+
+static int target_installed(const Target *t)
+{
+    char p[512];
+    const char *bootdir = delete_bootdir(t);
+
+    fs_join(p, sizeof(p), bootdir, "bzImage");
+    if (fs_exists(p))
+        return 1;
+
+    fs_join(p, sizeof(p), bootdir, "initramfs.cpio.gz");
+    return fs_exists(p);
+}
+
+static void render_delete(void)
+{
+    static const char *labels[MAX_TARGETS];
+    static const char *details[MAX_TARGETS];
+
+    for (int i = 0; i < g_target_count; i++) {
+        labels[i] = g_targets[i].label;
+        details[i] = target_installed(&g_targets[i]) ? "Linux build found" : "no Linux build found";
+    }
+
+    header("Delete current build",
+           "Pick the install to delete: boot files, the staged archive and the internal image go.",
+           0, 0);
+
+    if (g_target_count == 0) {
+        ui_text(120, 360, 30, C_ERROR, "No USB drive found. Plug one in and reopen this screen.");
+    } else {
+        draw_list(g_target_sel, labels, details, g_target_count, 360, 96, 32, 21);
+    }
+
+    footer("X Select     O Back     D-Pad Move");
+}
+
+static void render_delete_confirm(void)
+{
+    const Target *t = &g_targets[g_target_sel];
+    int y = 360;
+
+    header("Delete this build?", "This cannot be undone.", 0, 0);
+
+    ui_text_b(120, y, 30, C_DIM, "Target");
+    ui_text(480, y, 30, C_TEXT, "%s", t->label);
+    y += 54;
+
+    ui_text_b(120, y, 30, C_DIM, "Boot files");
+    ui_text(480, y, 30, C_TEXT, "%s", delete_bootdir(t));
+    y += 54;
+
+    ui_text_b(120, y, 30, C_DIM, "Removes");
+    ui_text(480, y, 30, C_WARN, "bzImage, initramfs.cpio.gz, boot args, vram.txt, job, distro archive");
+    y += 54;
+
+    if (t->internal) {
+        ui_text_b(120, y, 30, C_DIM, "Image");
+        ui_text(480, y, 30, C_WARN, "/user/app/linux.img (the installed Linux root)");
+        y += 54;
+    }
+
+    footer("X Delete     O Back");
+}
+
 static void render_work(void)
 {
     char buf[160];
@@ -884,7 +972,7 @@ static void render_work(void)
 
 static void render_done(void)
 {
-    header(g_boot_mode ? "Linux is starting" : "Installation queued", "", 0, 0);
+    header(g_boot_mode ? "Linux is starting" : g_done_title, "", 0, 0);
     paragraph_draw(120, 340, 28, C_TEXT, g_done_text, FRAME_W - 240);
     footer("X Back to menu");
 }
@@ -907,6 +995,8 @@ static void render(void)
     case SCR_DISTRO:  render_distro();  break;
     case SCR_CONFIRM: render_confirm(); break;
     case SCR_OPTIONS: render_options(); break;
+    case SCR_DELETE:  render_delete();  break;
+    case SCR_DELETE_CONFIRM: render_delete_confirm(); break;
     case SCR_WORK:    render_work();    break;
     case SCR_DONE:    render_done();    break;
     case SCR_ERROR:   render_error();   break;
@@ -1181,6 +1271,8 @@ static int run_install(void)
     const Target *t = &g_targets[g_target_sel];
     const DistroEntry *d = &DISTROS[g_distro_sel];
     char bootdir[512];
+
+    g_done_title = "Installation queued";
     char path[512];
     char marker[512];
     char dst[512];
@@ -1257,7 +1349,15 @@ static int run_install(void)
         else
             fs_join(dst, sizeof(dst), bootdir, "distro.tar.xz");
 
-        if (d->url) {
+        if (d->bundled) {
+            if (fs_exists(dst)) {
+                notify("Reusing the distro already in %s", dst);
+            } else if (!put_file(BUNDLED_DISTRO, dst, "the bundled ps4arch distro")) {
+                snprintf(g_error, sizeof(g_error),
+                         "The bundled distro is missing from the package (%s).", BUNDLED_DISTRO);
+                return 0;
+            }
+        } else if (d->url) {
             /* Downloads land on a .part file and are renamed only when complete,
              * so an existing archive is a finished one - do not pull 2 GB again. */
             if (fs_exists(dst)) {
@@ -1323,6 +1423,79 @@ static int run_install(void)
                  PAYLOAD_ELF);
     }
 
+    return 1;
+}
+
+static const char *const DELETE_FILES[] = {
+    "bzImage",
+    "initramfs.cpio.gz",
+    "bootargs.txt",
+    "bootargs.extra",
+    "vram.txt",
+    "ps4li.conf",
+    "ps4li.installed",
+    "ps4li.done",
+    "distro.tar.xz",
+    NULL
+};
+
+static int delete_boot_files(const char *bootdir)
+{
+    char p[512];
+    int removed = 0;
+
+    for (int i = 0; DELETE_FILES[i]; i++) {
+        fs_join(p, sizeof(p), bootdir, DELETE_FILES[i]);
+        if (!fs_exists(p))
+            continue;
+        if (remove(p) == 0) {
+            removed++;
+            log_persist("delete: removed %s", p);
+        } else {
+            log_persist("delete: could not remove %s (errno %d)", p, errno);
+        }
+    }
+    return removed;
+}
+
+static int run_delete(void)
+{
+    const Target *t = &g_targets[g_target_sel];
+    char bootdir[512];
+    int removed = 0;
+    int image_removed = 0;
+
+    snprintf(bootdir, sizeof(bootdir), "%s", delete_bootdir(t));
+    notify("Deleting the Linux build in %s", bootdir);
+    render_work_now();
+
+    removed += delete_boot_files(bootdir);
+
+    if (t->internal) {
+        /* The staged archive lives on /data; the image is the PS4-side view
+         * of /ps4hdd/app/linux.img. */
+        if (fs_exists(INTERNAL_DISTRO) && remove(INTERNAL_DISTRO) == 0)
+            removed++;
+        if (fs_exists(INTERNAL_IMAGE_APP) && remove(INTERNAL_IMAGE_APP) == 0)
+            image_removed = 1;
+    }
+
+    if (removed == 0 && !image_removed) {
+        snprintf(g_error, sizeof(g_error),
+                 "Nothing to delete in %s: no Linux build was found there.", bootdir);
+        return 0;
+    }
+
+    snprintf(g_done_text, sizeof(g_done_text),
+             "%d item(s) deleted from %s.%s\n\n"
+             "%s",
+             removed + image_removed, bootdir,
+             image_removed ? "\n\nThe internal Linux image (/user/app/linux.img) was removed as well." : "",
+             t->internal
+                 ? "The space on the internal drive is free again. Reinstall from Install Linux."
+                 : "The USB drive is clean again.");
+    g_done_title = "Build deleted";
+    log_persist("delete: %d item(s) removed from %s", removed + image_removed, bootdir);
     return 1;
 }
 
@@ -1532,7 +1705,7 @@ static int auto_pick(void)
     g_kernel_sel = 0;
 
     for (int i = 0; i < (int)(sizeof(DISTROS) / sizeof(DISTROS[0])); i++) {
-        if (!DISTROS[i].url)
+        if (!DISTROS[i].url && !DISTROS[i].bundled)
             continue;
         g_distro_sel = i;
         g_boot_mode = 0;
@@ -1548,9 +1721,9 @@ static void handle_input(UiInput in)
     switch (g_screen) {
     case SCR_HOME:
         if (in.up)
-            g_menu_sel = (g_menu_sel + 3) % 4;
+            g_menu_sel = (g_menu_sel + 4) % 5;
         if (in.down)
-            g_menu_sel = (g_menu_sel + 1) % 4;
+            g_menu_sel = (g_menu_sel + 1) % 5;
 
         if (in.confirm) {
             if (g_menu_sel == 0 || g_menu_sel == 1) {
@@ -1565,11 +1738,48 @@ static void handle_input(UiInput in)
                     g_screen = SCR_TARGET;
                 }
             } else if (g_menu_sel == 2) {
+                g_target_sel = 0;
+                discover_targets();
+                g_screen = SCR_DELETE;
+            } else if (g_menu_sel == 3) {
                 g_option_sel = 0;
                 g_screen = SCR_OPTIONS;
             } else {
                 exit(0);
             }
+        }
+        break;
+
+    case SCR_DELETE:
+        if (in.up && g_target_sel > 0)
+            g_target_sel--;
+        if (in.down && g_target_sel + 1 < g_target_count)
+            g_target_sel++;
+
+        if (in.back)
+            g_screen = SCR_HOME;
+
+        if (in.confirm && g_target_count > 0) {
+            if (!target_installed(&g_targets[g_target_sel])) {
+                snprintf(g_error, sizeof(g_error),
+                         "No Linux build was found in %s.", g_targets[g_target_sel].label);
+                fail_screen();
+            } else {
+                g_screen = SCR_DELETE_CONFIRM;
+            }
+        }
+        break;
+
+    case SCR_DELETE_CONFIRM:
+        if (in.back)
+            g_screen = SCR_DELETE;
+        if (in.confirm) {
+            g_screen = SCR_WORK;
+            render_work_now();
+            if (run_delete())
+                g_screen = SCR_DONE;
+            else
+                fail_screen();
         }
         break;
 
@@ -1643,6 +1853,11 @@ static void handle_input(UiInput in)
             const DistroEntry *d = &DISTROS[g_distro_sel];
             unsigned long long need = d->size ? d->size + (64ULL * 1024ULL * 1024ULL) : 0;
             long long free_bytes = target_free(t);
+
+            if (d->bundled) {
+                long long bsz = fs_size(BUNDLED_DISTRO);
+                need = bsz > 0 ? (unsigned long long)bsz + (64ULL * 1024ULL * 1024ULL) : 0;
+            }
 
             if (need && free_bytes > 0 && (unsigned long long)free_bytes < need) {
                 snprintf(g_error, sizeof(g_error),

@@ -1,0 +1,6 @@
+NAME="ps4arch"
+PRETTY_NAME="ps4arch (Niri + DMS)"
+ID=ps4arch
+BUILD_ID=rolling
+HOME_URL="https://github.com/9ssault/ps4linuxfpkg"
+ANSIBLE_DISTRIBUTION_VERSION="rolling"

@@ -12,7 +12,7 @@
 #   ps4li install [-y] write the job next to the boot files and run it
 #   ps4li wipe         same, but erases an existing Linux image
 
-. /functions.sh 2>/dev/null
+. /bin/functions/all.sh 2>/dev/null
 
 FS=ext4
 SIZE_GB=0
